@@ -10,9 +10,21 @@ export const ADMIN_IDS = [
 export const OFFER_TIMEOUT_SEC = 180;
 // Через сколько минут после выдачи реквизитов заявка без чека просрочена
 export const RECEIPT_TIMEOUT_MIN = 30;
-// Допуск по сумме в чеке, копеек (0 = точное совпадение)
+// Допуск по сумме в чеке, копеек (0 = точное совпадение). Нужен только подсказке.
 export const AMOUNT_TOLERANCE_KOP = 0;
-// Максимальный размер PDF-чека (getFileContent читает до 20 МБ)
-export const MAX_PDF_BYTES = 10 * 1024 * 1024;
+// Максимальный размер чека (getFileContent читает до 20 МБ)
+export const MAX_RECEIPT_BYTES = 10 * 1024 * 1024;
+
+// Чеки проверяет команда обменника вручную: смотрит чек и своё поступление
+// в банке и жмёт «Деньги поступили» / «Не поступили».
+// true — дополнительно показывать в карточке чека подсказку автоматического
+// разбора PDF (найдены ли сумма, телефон, банк, получатель). Решение всё
+// равно за командой.
+export const RECEIPT_AUTO_HINT = false;
+
+// Сколько часов действует ссылка-приглашение в команду
+export const INVITE_TTL_HOURS = 24;
+// Имя бота без @ для ссылок-приглашений. Пусто — бот узнает его сам (getMe).
+export const BOT_USERNAME = '';
 
 export const isAdmin = (id) => ADMIN_IDS.includes(Number(id));

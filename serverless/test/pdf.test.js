@@ -61,3 +61,16 @@ test('несовпадения и PDF без текста', () => {
   assert.ok(!img.readable && !img.ok);
   assert.equal(extractText(new Uint8Array([1, 2, 3])), '');
 });
+
+test('получатель: только юрлицо или ИП с верным ИНН', async () => {
+  const { innValid, payeeKind } = await import('../tgcloud/lib/normalize.js');
+  assert.ok(innValid('7707083893'));
+  assert.ok(innValid('770000000082'));
+  assert.ok(!innValid('7707083890'));
+  assert.equal(payeeKind('ПАО Сбербанк', '7707083893').kind, 'ЮЛ');
+  assert.equal(payeeKind('ООО «Альфа»', '7700000009').kind, 'ЮЛ');
+  assert.equal(payeeKind('ИП Иванов Иван Иванович', '770000000082').kind, 'ИП');
+  assert.ok(payeeKind('Иванов Иван Иванович', '770000000082').error);
+  assert.ok(payeeKind('ИП Иванов', '7700000009').error);
+  assert.ok(payeeKind('ООО Ромашка', '770000000082').error);
+});

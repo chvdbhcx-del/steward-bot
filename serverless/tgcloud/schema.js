@@ -119,3 +119,35 @@ export const auditLog = table('audit_log', {
   entityId: integer('entity_id'),
   data: text('data').notNull().default('{}'),
 });
+
+// Одноразовые приглашения в команду обменника (ссылка t.me/<бот>?start=inv_<код>)
+export const invites = table('invites', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  code: text('code').notNull().unique(),
+  exchangerId: integer('exchanger_id').notNull(),
+  role: text('role').notNull(), // support | lead
+  createdBy: integer('created_by').notNull(),
+  createdAt: integer('created_at').notNull(),
+  expiresAt: integer('expires_at').notNull(),
+  usedBy: integer('used_by'),
+  usedAt: integer('used_at'),
+});
+
+// Имена пользователей Telegram для списков (команда, клиенты)
+export const people = table('people', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  tgId: integer('tg_id').notNull().unique(),
+  name: text('name').notNull(),
+  username: text('username'),
+  seenAt: integer('seen_at').notNull(),
+});
+
+// Шаг меню, который ждёт ввода текста (курс, телефон, название…)
+export const dialogs = table('dialogs', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  tgId: integer('tg_id').notNull().unique(),
+  kind: text('kind').notNull(),
+  data: text('data').notNull().default('{}'),
+  messageId: integer('message_id'),
+  createdAt: integer('created_at').notNull(),
+});
