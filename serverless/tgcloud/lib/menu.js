@@ -309,10 +309,10 @@ async function scrBanks(user) {
 }
 
 const ORDER_FILTERS = {
-  today: { title: 'Сегодня', where: 'created_at >= :t', params: () => ({ ':t': todayStart() }) },
-  review: { title: 'Ждут вас', where: 'status = :s', params: () => ({ ':s': S.adminReview }) },
-  team: { title: 'Чек у команды', where: 'status IN (:a, :b)', params: () => ({ ':a': S.receiptReceived, ':b': S.receiptMatched }) },
-  open: { title: 'В работе', where: 'status IN (:a, :b)', params: () => ({ ':a': S.awaiting, ':b': S.issued }) },
+  today: { title: 'Сегодня', where: 'o.created_at >= :t', params: () => ({ ':t': todayStart() }) },
+  review: { title: 'Ждут вас', where: 'o.status = :s', params: () => ({ ':s': S.adminReview }) },
+  team: { title: 'Чек у команды', where: 'o.status IN (:a, :b)', params: () => ({ ':a': S.receiptReceived, ':b': S.receiptMatched }) },
+  open: { title: 'В работе', where: 'o.status IN (:a, :b)', params: () => ({ ':a': S.awaiting, ':b': S.issued }) },
 };
 const STATUS_ICON = {
   [S.awaiting]: '🕐', [S.issued]: '💳', [S.receiptReceived]: '🧾', [S.receiptMatched]: '🧾',

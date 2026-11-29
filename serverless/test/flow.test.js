@@ -323,6 +323,20 @@ test('саппорт видит счета без кнопок управлен�
   assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.'));
 });
 
+test('экраны заявок, банков и клиентов открываются', async () => {
+  await issued();
+  for (const f of ['today', 'review', 'team', 'open']) {
+    await onCallback(cbm(1, `m:ord:${f}`));
+    assert.match(lastEdit().text, /Заявки/);
+  }
+  await onCallback(cbm(1, 'm:ord:open'));
+  assert.match(lastEdit().text, /№\d+ · 1 000,00 ₽ · Реквизиты выданы · Alpha/);
+  await onCallback(cbm(1, 'm:banks'));
+  assert.match(lastEdit().text, /Сбербанк/);
+  await onCallback(cbm(1, 'm:cl'));
+  assert.match(lastEdit().text, /Всего: 1/);
+});
+
 test('отмена ввода', async () => {
   await onCallback(cbm(10, `i:rate:${w.ex1}`));
   await onCallback(cbm(10, 'x'));
