@@ -180,7 +180,7 @@ test('сквозной сценарий через обработчики', asyn
   assert.ok(sent((c) => c.chat_id === 10 && c.text?.includes('Счёт №1 добавлен')).length);
   assert.equal((await db.get('SELECT COUNT(*) AS n FROM accounts')).n, 1); // посторонний счёт не добавил
 
-  await onMessage(msg(500, '1 000,00'));
+  await onMessage(msg(500, '1 000,00\nСбер'));
   const offer = sent((c) => c.chat_id === -1001 && c.text?.includes('Новая заявка'))[0];
   const data = offer.reply_markup.inline_keyboard[0][0].callback_data;
   await onCallback(cb(11, data, -1001));
@@ -203,7 +203,7 @@ test('новый пользователь автоматически стано�
   assert.equal(c.name, 'Пётр');
   assert.equal(c.kind, 'own');
   assert.ok(sent((x) => x.chat_id === 777 && x.text.includes('сумму')).length);
-  await onMessage(msg(777, '2000'));
+  await onMessage(msg(777, '2000\nСбер'));
   assert.ok(await db.get("SELECT id FROM orders WHERE client_id = :c", { ':c': c.id }));
 });
 
@@ -555,7 +555,7 @@ test('клиент указывает кошелёк TRC20 в профиле, а
   assert.match(card.text, new RegExp(`Кошелёк: <b>TRC20</b> <code>${TRON}</code>`));
   await sv.confirmPayout(o, 1);
   assert.equal((await sv.payoutOf(o.id)).wallet, `TRC20 ${TRON}`);
-  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes(`На кошелёк: TRC20 <code>${TRON}</code>`)).length);
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes(`На кошелёк: <b>TRC20</b> <code>${TRON}</code>`)).length);
   // админ видит кошелёк в профиле клиента
   await onCallback(cbm(1, 'm:pf:500'));
   assert.match(lastEdit().text, new RegExp(TRON));
@@ -601,3 +601,81 @@ async function freshWorldEmpty() {
   resetDb(schema);
   calls.length = 0;
 }
+
+test('заявка «сумма + банк»: уходит обменнику, у которого есть счёт в этом банке', async () => {
+  assert.deepEqual((await import('../tgcloud/lib/normalize.js')).parseRequest('15 000 ₽ Сбер'), { amount: 1500000, bank: 'Сбер' });
+  await onMessage(msg(500, '15000\nТинькофф'));
+  // У Alpha только Сбербанк, поэтому заявка сразу у Beta со счётом в Т-Банке
+  assert.equal(sent((c) => c.chat_id === -1001 && c.text?.includes('Новая заявка')).length, 0);
+  const offer = sent((c) => c.chat_id === -1002 && c.text?.includes('Новая заявка')).at(-1);
+  assert.match(offer.text, /Клиент платит из: <b>Т-Банк<\/b>/);
+  assert.equal(await sv.takeOrder(1, w.a2, 21, -1002), 'ok');
+});
+
+test('заявка без банка: бот предлагает банки кнопками', async () => {
+  await onMessage(msg(500, '15000'));
+  assert.equal(await db.get('SELECT id FROM orders'), null);
+  const ask = sent((c) => c.chat_id === 500 && c.text?.includes('Из какого банка')).at(-1);
+  const names = buttons(ask).map((x) => x.text);
+  assert.deepEqual(names.sort(), ['Сбербанк', 'Т-Банк'].sort());
+  await onMessage(msg(500, '15000\nПочта Банк'));
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Не знаю банк «Почта Банк»')).length);
+  const sber = buttons(ask).find((x) => x.text === 'Сбербанк');
+  await onCallback(cbm(500, sber.callback_data));
+  const o = await order(1);
+  assert.equal(o.amount, 1500000);
+  assert.equal((await sv.orderBank(1)).name, 'Сбербанк');
+  assert.ok(sent((c) => c.chat_id === -1001 && c.text?.includes('Клиент платит из: <b>Сбербанк</b>')).length);
+});
+
+test('нет счёта в банке клиента — клиенту предлагают другой банк', async () => {
+  await db.run("UPDATE accounts SET status = 'disabled' WHERE id = :a", { ':a': w.a2 });
+  await onMessage(msg(500, '15000\nТ-Банк'));
+  assert.equal((await order(1)).status, S.noRequisites);
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('в банке <b>Т-Банк</b>') && c.text.includes('другой банк')).length);
+});
+
+test('сотрудник команды сам заводит получателя ООО/ИП, сеть получает уведомление', async () => {
+  await onCallback(cbm(11, `m:accs:${w.ex1}`));
+  await press(11, 'Получатель (ООО / ИП)');
+  await onMessage(msg(11, 'Петров Пётр'));
+  assert.ok(sent((c) => c.chat_id === 11 && c.text?.includes('только юрлицо или ИП')).length);
+  await onMessage(msg(11, 'ООО «Альфа Обмен»'));
+  await onMessage(msg(11, '7700000009'));
+  const p = await db.get("SELECT * FROM payees WHERE inn = '7700000009' AND exchanger_id = :e", { ':e': w.ex1 });
+  assert.equal(p.active, 1);
+  const note = sent((c) => c.chat_id === 1 && c.text?.includes('завела получателя')).at(-1);
+  assert.ok(note && buttons(note).some((x) => x.callback_data === `a:pyon:${p.id}`));
+  // повторный ИНН не заводится
+  await assert.rejects(sv.addPayee(w.ex1, 'ООО Другое', '7700000009', 11), /уже есть/);
+  // чужая команда не может
+  await assert.rejects(sv.addPayee(w.ex1, 'ООО Чужое', '7700000009', 21), /сотрудник команды/);
+  // команда отключает, включает только сеть
+  await sv.setPayeeActive(p, false, 11);
+  await assert.rejects(sv.setPayeeActive(p, true, 11), /сотрудник сети/);
+  await sv.setPayeeActive(p, true, 1);
+  assert.equal((await db.get('SELECT active FROM payees WHERE id = :p', { ':p': p.id })).active, 1);
+});
+
+test('клиент называет кошелёк, название видно в профиле и в выплате', async () => {
+  const TRON = 'TQrZ8tKfjL2kK1j3SS1uWpV6a1hX3Z9xYq';
+  await onCallback(cbm(500, 'i:wal'));
+  await onMessage(msg(500, TRON));
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Как назвать кошелёк')).length);
+  await onMessage(msg(500, 'Binance'));
+  assert.equal((await sv.walletOf(w.client)).label, 'Binance');
+  await onMessage(msg(500, '🪪 Профиль'));
+  const p = calls.filter((c) => c.chat_id === 500 && c.text?.includes('Мой профиль')).at(-1);
+  assert.match(p.text, /«Binance» · <b>TRC20<\/b>/);
+  assert.ok(buttons(p).some((x) => x.callback_data === 'i:walname'));
+  // новый адрес сбрасывает название, а заявка вместо названия остаётся заявкой
+  await onCallback(cbm(500, 'i:wal'));
+  await onMessage(msg(500, 'TXYZ8tKfjL2kK1j3SS1uWpV6a1hX3Z9xYq'));
+  assert.equal((await sv.walletOf(w.client)).label, null);
+  await onMessage(msg(500, '15000\nСбер'));
+  assert.equal((await sv.walletOf(w.client)).label, null);
+  assert.ok(await order(1));
+  await sv.setWalletLabel(await client(), 'Основной');
+  assert.equal((await sv.walletOf(w.client)).label, 'Основной');
+  await assert.rejects(sv.setWalletLabel(await client(), 'x'.repeat(40)), /32/);
+});

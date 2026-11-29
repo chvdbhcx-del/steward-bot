@@ -21,6 +21,25 @@ export function parseAmount(raw) {
   return kop > 0 && Number.isSafeInteger(kop) ? kop : null;
 }
 
+/**
+ * Заявка клиента: сумма и банк, из которого он будет платить.
+ * «15000\nСбер», «15 000 ₽ Сбер», «15000». bank — текст банка или null.
+ */
+export function parseRequest(raw) {
+  const t = String(raw ?? '').trim();
+  const lines = t.split(/\n+/).map((x) => x.trim()).filter(Boolean);
+  if (lines.length >= 2) {
+    const amount = parseAmount(lines[0]);
+    return amount === null ? null : { amount, bank: lines.slice(1).join(' ') };
+  }
+  const whole = parseAmount(t);
+  if (whole !== null) return { amount: whole, bank: null };
+  const m = /^([\d\s  .,]+(?:₽|руб\.?|р\.?|rub)?)\s+(\D.*)$/i.exec(t);
+  if (!m) return null;
+  const amount = parseAmount(m[1]);
+  return amount === null ? null : { amount, bank: m[2].trim() };
+}
+
 export function formatAmount(kop) {
   const r = Math.floor(kop / 100).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
   return `${r},${String(kop % 100).padStart(2, '0')}`;

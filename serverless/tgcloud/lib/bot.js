@@ -3,7 +3,7 @@ import { api } from 'sdk';
 import { q, byId, audit, now } from './store.js';
 import { S } from './status.js';
 import { isAdmin, MAX_RECEIPT_BYTES } from './config.js';
-import { formatPhone, parseAmount, phone10 } from './normalize.js';
+import { formatPhone, parseRequest, phone10 } from './normalize.js';
 import * as sv from './services.js';
 import * as ui from './ui.js';
 import * as menu from './menu.js';
@@ -65,14 +65,14 @@ async function resolveClient(from) {
   return client;
 }
 
-const CLIENT_HELLO = `👋 ${ui.b('Здравствуйте!')}\n\nНапишите сумму в рублях, которую хотите обменять, например: ${ui.code('15000')}\n\nЯ пришлю реквизиты, а после оплаты вы отправите сюда чек.`;
+const CLIENT_HELLO = `👋 ${ui.b('Здравствуйте!')}\n\nНапишите сумму в рублях и банк, из которого будете платить, например:\n${ui.code('15000\nСбер')}\n\nЯ пришлю реквизиты, а после оплаты вы отправите сюда чек.`;
 
 async function staffWelcome(chatId, user, extra = '') {
   await ui.html(chatId, `${extra}Меню всегда под кнопкой ${ui.b(menu.MENU_BUTTON)} внизу экрана.`, { reply_markup: menu.menuKeyboard });
   await menu.sendHome(chatId, user);
 }
 
-const HOW = 'Заявки приходят в чат команды: выберите счёт кнопкой, а когда клиент пришлёт чек — проверьте поступление в банке и нажмите «Деньги поступили». В меню можно менять курс и счета (телефон и банк) и приглашать коллег.';
+const HOW = 'Заявки приходят в чат команды: выберите счёт кнопкой, а когда клиент пришлёт чек — проверьте поступление в банке и нажмите «Деньги поступили». В меню можно менять курс, заводить получателей (ООО/ИП) и счета и приглашать коллег.';
 
 async function roleWelcome(chatId, user, list) {
   const head = list.map(({ ex }) => `🎉 ${ui.b(`Вы в команде «${ex.name}»`)}`).join('\n');
@@ -208,13 +208,29 @@ export async function onMessage(msg) {
   }
 
   if (msg.text && !c) {
-    const amount = parseAmount(msg.text);
-    if (amount === null) return ui.html(msg.chat.id, `Не понял сумму. Напишите число, например: ${ui.code('15000')}`);
-    const busy = await q.get('SELECT * FROM orders WHERE client_id = :c AND status IN (:a, :b, :r)', { ':c': client.id, ':a': S.awaiting, ':b': S.issued, ':r': S.receiptReceived });
-    if (busy) return ui.html(msg.chat.id, `У вас уже есть активная ${ui.b(`заявка №${busy.id}`)} (${ui.esc(busy.status.toLowerCase())}). Дождитесь её завершения.`);
-    await ui.html(msg.chat.id, `⏳ Ищу реквизиты на ${ui.b(ui.rub(amount))}…`);
-    await sv.createOrder(client, amount);
+    const req = parseRequest(msg.text);
+    if (!req) return ui.html(msg.chat.id, `Не понял заявку. Напишите сумму и банк, из которого будете платить, например:\n${ui.code('15000\nСбер')}`);
+    const bank = req.bank ? await sv.findBank(req.bank) : null;
+    if (!bank) return askBank(msg.chat.id, req.amount, req.bank);
+    return startOrder(msg.chat.id, client, req.amount, bank);
   }
+}
+
+/** Сумма без банка или банк не распознан: показать банки, где сейчас есть реквизиты. */
+async function askBank(chatId, amount, raw) {
+  const banks = await sv.availableBanks();
+  if (!banks.length) return ui.html(chatId, '😔 Сейчас нет свободных реквизитов. Попробуйте чуть позже.');
+  const head = raw ? `Не знаю банк «${ui.esc(raw)}».` : `Из какого банка будете платить ${ui.b(ui.rub(amount))}?`;
+  const rows = [];
+  for (let i = 0; i < banks.length; i += 2) rows.push(banks.slice(i, i + 2).map((bk) => ui.btn(bk.name, `ob:${amount}:${bk.id}`)));
+  return ui.html(chatId, `${head} Выберите банк кнопкой или напишите заявку так:\n${ui.code(`${Math.floor(amount / 100)}\n${banks[0].name}`)}`, { reply_markup: ui.kb(rows) });
+}
+
+async function startOrder(chatId, client, amount, bank) {
+  const busy = await q.get('SELECT * FROM orders WHERE client_id = :c AND status IN (:a, :b, :r)', { ':c': client.id, ':a': S.awaiting, ':b': S.issued, ':r': S.receiptReceived });
+  if (busy) return ui.html(chatId, `У вас уже есть активная ${ui.b(`заявка №${busy.id}`)} (${ui.esc(busy.status.toLowerCase())}). Дождитесь её завершения.`);
+  await ui.html(chatId, `⏳ Ищу реквизиты на ${ui.b(ui.rub(amount))} в банке ${ui.b(bank.name)}…`);
+  await sv.createOrder(client, amount, bank.id);
 }
 
 const TAKE_TEXT = {
@@ -247,6 +263,15 @@ export async function onCallback(cb) {
 
   if (['m', 'a', 'i', 'bk', 'wn', 'x'].includes(kind)) return menu.onMenuCallback(cb, parts);
 
+  if (kind === 'ob') {
+    // Клиент выбрал банк кнопкой после суммы без банка
+    const client = await resolveClient(cb.from);
+    const bank = await byId('banks', Number(y));
+    if (!client || !bank || !(id > 0)) return ui.answer(cb, 'Этот выбор уже не актуален.', true);
+    await ui.dropButtons(cb.message);
+    await ui.answer(cb, '');
+    return startOrder(cb.message.chat.id, client, id, bank);
+  }
   if (kind === 'tk') {
     const r = await sv.takeOrder(id, Number(y), user, cb.message.chat.id, who);
     return ui.answer(cb, TAKE_TEXT[r], r !== 'ok');

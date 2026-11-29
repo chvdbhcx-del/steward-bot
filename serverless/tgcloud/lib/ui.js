@@ -63,22 +63,23 @@ export async function toAdmins(text, extra) { for (const a of ADMIN_IDS) await h
 
 export const payeeLine = (name, inn) => `${esc(name)}${inn ? ` · ИНН ${code(inn)}` : ''}`;
 
-export function offerText(order, ex) {
+export function offerText(order, ex, bank = null) {
   const u = usdt(order.amount, ex.rate);
   return [
     `🆕 ${b(`Новая заявка №${order.id}`)}`,
     '',
     `💰 Сумма: ${b(rub(order.amount))}`,
+    bank ? `🏦 Клиент платит из: ${b(bank.name)}` : null,
     `📈 Курс: ${esc(ex.rate)} ₽/USDT${u ? ` · ≈ ${b(u + ' USDT')}` : ''}`,
     `⏳ Через ${Math.round(OFFER_TIMEOUT_SEC / 60)} мин уйдёт следующему обменнику`,
     '',
     '👇 Выберите счёт, на который примете оплату:',
-  ].join('\n');
+  ].filter((x) => x !== null).join('\n');
 }
 
-export function offer(order, ex, accounts) {
+export function offer(order, ex, accounts, bank = null) {
   const rows = accounts.map((a) => [btn(`💳 ${a.bank_name} ${mask(a.phone10)} · ${short(a.payee_name)}`, `tk:${order.id}:${a.id}`)]);
-  return html(ex.chat_id, offerText(order, ex), { reply_markup: kb(rows) });
+  return html(ex.chat_id, offerText(order, ex, bank), { reply_markup: kb(rows) });
 }
 
 const short = (s) => (String(s).length > 24 ? String(s).slice(0, 23) + '…' : String(s));

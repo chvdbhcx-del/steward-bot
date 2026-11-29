@@ -185,5 +185,14 @@ export const wallets = table('wallets', {
   clientId: integer('client_id').notNull().unique(),
   network: text('network').notNull(), // TRC20 | ERC20 | BEP20
   address: text('address').notNull(),
+  label: text('label'), // название кошелька от клиента, «Binance», «Основной»
   updatedAt: integer('updated_at').notNull(),
+});
+
+// Банк, из которого клиент будет платить: вторая строка заявки («15000\nСбер»).
+// Заявка уходит только тем обменникам, у кого есть счёт в этом банке.
+export const orderBanks = table('order_banks', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  orderId: integer('order_id').notNull().unique(),
+  bankId: integer('bank_id').notNull(),
 });

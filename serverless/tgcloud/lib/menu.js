@@ -6,7 +6,7 @@ import { api } from 'sdk';
 import { q, byId, insert, now, audit } from './store.js';
 import { S } from './status.js';
 import { isAdmin, BOT_USERNAME, INVITE_TTL_HOURS, PENDING_ROLE_TTL_HOURS } from './config.js';
-import { formatAmount, formatPhone, phone10, payeeKind, legalForm } from './normalize.js';
+import { formatAmount, formatPhone, phone10, payeeKind, legalForm, parseAmount } from './normalize.js';
 import * as sv from './services.js';
 import { esc, b, code, kb, btn, urlBtn } from './ui.js';
 import * as ui from './ui.js';
@@ -243,12 +243,12 @@ async function scrAccounts(user, exId) {
       if (manage) rows.push([btn(`${sv.ACC_STATUS[a.status].split(' ')[0]} ${a.bank_name} ${formatPhone(a.phone10)}`, `m:ac:${a.id}`)]);
     }
     if (manage && p.active) rows.push([btn(`➕ Счёт для ${short(p.receipt_name)}`, `i:accadd:${p.id}`)]);
-    if (admin) rows.push([btn(`⚙️ ${short(p.receipt_name, 28)}`, `m:py:${p.id}`)]);
+    if (manage) rows.push([btn(`⚙️ ${short(p.receipt_name, 28)}`, `m:py:${p.id}`)]);
   }
-  if (!payees.length) lines.push('', 'Получателей пока нет. Их заводит сотрудник сети: только юрлица и ИП обменника.');
-  if (admin) rows.push([btn('➕ Получатель (ООО / ИП)', `i:payee:${ex.id}`)]);
+  if (!payees.length) lines.push('', 'Получателей пока нет. Добавьте юрлицо или ИП обменника, на которое принимаете оплату.');
+  if (manage) rows.push([btn('➕ Получатель (ООО / ИП)', `i:payee:${ex.id}`)]);
   lines.push('', '🟢 выдаётся · ⚪️ выключен · 🔴 приостановлен сетью');
-  if (!admin) lines.push('Получателя меняет только сотрудник сети. Телефон и банк — руководитель команды.');
+  lines.push('Получатель — только ООО, АО или ИП с верным ИНН. Частные лица не принимаются.');
   rows.push(back(`m:ex:${ex.id}`));
   return { text: lines.join('\n'), markup: kb(rows) };
 }
@@ -280,9 +280,10 @@ async function scrAccount(user, accId) {
 }
 
 async function scrPayee(user, payeeId) {
-  need(isAdmin(user));
   const p = await byId('payees', payeeId);
   need(p, 'Получатель не найден.');
+  const admin = isAdmin(user);
+  need(await sv.canManage(user, p.exchanger_id));
   const k = payeeKind(p.receipt_name, p.inn);
   return {
     text: [
@@ -291,9 +292,10 @@ async function scrPayee(user, payeeId) {
       `ИНН: ${code(p.inn || '—')}`,
       `Тип: ${k.kind ?? '⚠️ не проходит проверку ЮЛ/ИП — отключите и заведите заново'}`,
       `Статус: ${p.active ? '🟢 счета выдаются' : '⛔ отключён, счета не выдаются'}`,
-    ].join('\n'),
+      !p.active && !admin ? '\nВключить его снова может сотрудник сети.' : null,
+    ].filter((x) => x !== null).join('\n'),
     markup: kb([
-      [btn(p.active ? '⛔ Отключить получателя' : '✅ Включить получателя', `a:pyon:${p.id}`)],
+      p.active || admin ? [btn(p.active ? '⛔ Отключить получателя' : '✅ Включить получателя', `a:pyon:${p.id}`)] : null,
       back(`m:accs:${p.exchanger_id}`, '⬅️ К счетам'),
     ]),
   };
@@ -440,7 +442,7 @@ export async function scrProfile(viewer, tgId) {
       `📋 Заявок: ${st.n}, успешных: ${st.ok}`,
       `💰 Обменяно: ${b(ui.rub(st.sum))}`,
       `🪙 Получено USDT: ${b(usdtGot.toFixed(2))}`,
-      wallet ? `👛 Кошелёк для выплат: ${b(wallet.network)}\n${code(wallet.address)}` : `👛 Кошелёк для выплат: ${b('не указан')}${self ? ' — укажите, чтобы получать USDT' : ''}`,
+      wallet ? `👛 Кошелёк для выплат: ${wallet.label ? `«${esc(wallet.label)}» · ` : ''}${b(wallet.network)}\n${code(wallet.address)}` : `👛 Кошелёк для выплат: ${b('не указан')}${self ? ' — укажите, чтобы получать USDT' : ''}`,
       unpaid.length ? `💸 Ждёт выплаты: ${unpaid.length} ${unpaid.length === 1 ? 'заявка' : 'заявки'} · ≈ ${esc(unpaidUsdt.toFixed(2))} USDT` : null,
       st.first ? `📅 Первая заявка: ${esc(ui.dateTime(st.first).slice(0, 10))}` : null,
       active ? `⏳ Сейчас: ${b(`заявка №${active.id}`)} · ${esc(active.status.toLowerCase())}` : null);
@@ -450,7 +452,7 @@ export async function scrProfile(viewer, tgId) {
   }
 
   const rows = [];
-  if (self && client && !memberships.length && !isAdmin(tgId)) rows.push([btn(wallet ? '✏️ Изменить кошелёк' : '👛 Указать кошелёк USDT', 'i:wal')]);
+  if (self && client && !memberships.length && !isAdmin(tgId)) rows.push([btn(wallet ? '✏️ Изменить кошелёк' : '👛 Указать кошелёк USDT', 'i:wal'), wallet ? btn('🏷 Название', 'i:walname') : null].filter(Boolean));
   if (admin) rows.push(...rows2(clientUnpaid.slice(0, 4).map((o) => btn(`💸 Выплата №${o.id} · ${sv.usdtDue(o)} USDT`, `m:po:${o.id}`))));
   if (admin && client && !memberships.length) rows.push([btn(client.active ? '⛔ Отключить клиента' : '✅ Включить клиента', `a:clt:${tgId}`)]);
   for (const m of memberships) {
@@ -502,6 +504,7 @@ const PROMPTS = {
   banknew: 'Пришлите название банка. Синонимы можно добавить через «|», например:\nСбербанк | Сбер, СберБанк Онлайн',
   banksyn: 'Пришлите синонимы через запятую, например: Сбер, СберБанк Онлайн',
   wal: 'Пришлите адрес кошелька USDT для выплат.\nTRC20 (TRON) начинается с T, ERC20 и BEP20 — с 0x.',
+  walname: 'Как назвать кошелёк? До 32 символов, например: Binance, Основной, Trust Wallet.',
   po: 'Пришлите сумму USDT и, если есть, хеш транзакции через пробел. Например:\n157.07 0x3f2a…',
   find: 'Пришлите @username или Telegram ID пользователя.',
   mbr: 'Пришлите @username нового сотрудника команды (или его Telegram ID).',
@@ -512,13 +515,22 @@ const PROMPTS = {
 async function startInput(cb, kind, data) {
   const user = cb.from.id;
   // Проверка прав до запроса ввода
-  if (['rate', 'mbr'].includes(kind)) need(await sv.canManage(user, data.ex));
-  if (['prio', 'exnew', 'payee', 'banknew', 'banksyn', 'cloff', 'clon', 'mbrl', 'find', 'po'].includes(kind)) need(isAdmin(user));
+  if (['rate', 'mbr', 'payee'].includes(kind)) need(await sv.canManage(user, data.ex));
+  if (['prio', 'exnew', 'banknew', 'banksyn', 'cloff', 'clon', 'mbrl', 'find', 'po'].includes(kind)) need(isAdmin(user));
   if (kind === 'accadd') { const p = await byId('payees', data.payee); need(p && (await sv.canManage(user, p.exchanger_id))); }
   if (kind === 'accedit') { const a = await sv.accountWithNames(data.acc); need(a && (await sv.canManage(user, a.exchanger_id))); }
-  if (kind === 'wal') need(await q.get('SELECT id FROM clients WHERE tg_id = :t AND active = 1', { ':t': user }));
+  if (kind === 'wal' || kind === 'walname') need(await q.get('SELECT id FROM clients WHERE tg_id = :t AND active = 1', { ':t': user }));
   await saveDialog(user, kind, data, cb.message.message_id);
   await ui.edit(cb.message.chat.id, cb.message.message_id, `✍️ ${esc(PROMPTS[kind])}`, kb([[btn('✖ Отмена', 'x')]]));
+}
+
+/** После сохранения адреса предложить назвать кошелёк. */
+async function askWalletName(chat, user, head, messageId = null) {
+  await saveDialog(user, 'walname', {}, null);
+  const text = `${head}\n\n✍️ ${esc(PROMPTS.walname)}`;
+  const markup = kb([[btn('Без названия', `m:pf:${user}`)]]);
+  if (messageId) await ui.edit(chat, messageId, text, markup);
+  else await ui.html(chat, text, { reply_markup: markup });
 }
 
 async function saveDialog(user, kind, data, messageId) {
@@ -597,7 +609,7 @@ export async function handleInput(msg) {
       case 'payee_inn': {
         const id = await sv.addPayee(data.ex, data.name, text, user);
         await clearDialog(user);
-        await ui.html(chat, `✅ Получатель №${id} ${b(data.name)} добавлен. Теперь руководитель команды может добавить ему счета.`);
+        await ui.html(chat, `✅ Получатель №${id} ${b(data.name)} добавлен. Теперь добавьте ему счета: телефон СБП и банк.`);
         return show(chat, null, await scrAccounts(user, data.ex)).then(() => true);
       }
       case 'accadd':
@@ -631,15 +643,24 @@ export async function handleInput(msg) {
         if (!p) return retry(chat, d, 'Не похоже на адрес USDT. Проверьте и пришлите ещё раз.');
         if (p.network) {
           await sv.setWallet(client, p.network, p.address);
-          await clearDialog(user);
-          await ui.html(chat, `✅ Кошелёк сохранён: ${b(p.network)} ${code(p.address)}`);
-          return show(chat, null, await scrProfile(user, user)).then(() => true);
+          await askWalletName(chat, user, `✅ Кошелёк сохранён: ${b(p.network)} ${code(p.address)}`);
+          return true;
         }
         await saveDialog(user, 'wal_net', { address: p.address }, null);
         await ui.html(chat, `Адрес ${code(p.address)} подходит для двух сетей. В какой сети отправлять USDT?`, {
           reply_markup: kb([[btn('ERC20 (Ethereum)', 'wn:ERC20'), btn('BEP20 (BNB Chain)', 'wn:BEP20')], [btn('✖ Отмена', 'x')]]),
         });
         return true;
+      }
+      case 'walname': {
+        // Клиент не стал называть кошелёк и сразу пишет заявку
+        if (parseAmount(text.split('\n')[0].trim()) !== null || /^\d/.test(text.trim())) { await clearDialog(user); return false; }
+        const client = await q.get('SELECT * FROM clients WHERE tg_id = :t AND active = 1', { ':t': user });
+        need(client);
+        const label = await sv.setWalletLabel(client, text);
+        await clearDialog(user);
+        await ui.html(chat, label ? `🏷 Кошелёк назван ${b(`«${label}»`)}.` : '🏷 Название убрано.');
+        return show(chat, null, await scrProfile(user, user)).then(() => true);
       }
       case 'po': {
         const [amount, ...rest] = text.split(/\s+/);
@@ -821,9 +842,8 @@ export async function onMenuCallback(cb, parts) {
       need(client);
       const { address } = JSON.parse(d.data || '{}');
       await sv.setWallet(client, name, address);
-      await clearDialog(user);
       await ui.answer(cb, 'Кошелёк сохранён.');
-      await show(chat, cb.message.message_id, await scrProfile(user, user));
+      await askWalletName(chat, user, `✅ Кошелёк сохранён: ${b(name)} ${code(address)}`, cb.message.message_id);
       return true;
     }
     if (kind === 'i') {
