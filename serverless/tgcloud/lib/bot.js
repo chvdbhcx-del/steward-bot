@@ -3,7 +3,7 @@ import { api } from 'sdk';
 import { q, byId, audit, now } from './store.js';
 import { S } from './status.js';
 import { isAdmin, MAX_RECEIPT_BYTES } from './config.js';
-import { formatPhone, parseRequest, phone10 } from './normalize.js';
+import { formatAmount, formatPhone, parseRequest, phone10 } from './normalize.js';
 import * as sv from './services.js';
 import * as ui from './ui.js';
 import * as menu from './menu.js';
@@ -65,7 +65,7 @@ async function resolveClient(from) {
   return client;
 }
 
-const CLIENT_HELLO = `👋 ${ui.b('Здравствуйте!')}\n\nНапишите сумму в рублях и банк, из которого будете платить, например:\n${ui.code('15000\nСбер')}\n\nЯ пришлю реквизиты, а после оплаты вы отправите сюда чек.`;
+const CLIENT_HELLO = `👋 Напишите сумму и банк, из которого будете платить:\n${ui.code('15000\nСбер')}`;
 
 async function staffWelcome(chatId, user, extra = '') {
   await ui.html(chatId, `${extra}Меню всегда под кнопкой ${ui.b(menu.MENU_BUTTON)} внизу экрана.`, { reply_markup: menu.menuKeyboard });
@@ -221,7 +221,7 @@ export async function onMessage(msg) {
 async function askBank(chatId, amount, raw) {
   const banks = await sv.availableBanks();
   if (!banks.length) return ui.html(chatId, '😔 Сейчас нет свободных реквизитов. Попробуйте чуть позже.');
-  const head = raw ? `Не знаю банк «${ui.esc(raw)}».` : `Из какого банка будете платить ${ui.b(ui.rub(amount))}?`;
+  const head = raw ? `Не знаю банк «${ui.esc(raw)}».` : `Из какого банка будете платить ${ui.b(`${formatAmount(amount).replace(/,00$/, '')} ₽`)}?`;
   const rows = [];
   for (let i = 0; i < banks.length; i += 2) rows.push(banks.slice(i, i + 2).map((bk) => ui.btn(bk.name, `ob:${amount}:${bk.id}`)));
   return ui.html(chatId, `${head} Выберите банк кнопкой или напишите заявку так:\n${ui.code(`${Math.floor(amount / 100)}\n${banks[0].name}`)}`, { reply_markup: ui.kb(rows) });
@@ -230,7 +230,7 @@ async function askBank(chatId, amount, raw) {
 async function startOrder(chatId, client, amount, bank) {
   const busy = await q.get('SELECT * FROM orders WHERE client_id = :c AND status IN (:a, :b, :r)', { ':c': client.id, ':a': S.awaiting, ':b': S.issued, ':r': S.receiptReceived });
   if (busy) return ui.html(chatId, `У вас уже есть активная ${ui.b(`заявка №${busy.id}`)} (${ui.esc(busy.status.toLowerCase())}). Дождитесь её завершения.`);
-  await ui.html(chatId, `⏳ Ищу реквизиты на ${ui.b(ui.rub(amount))} в банке ${ui.b(bank.name)}…`);
+  await ui.html(chatId, `⏳ Ищу реквизиты в банке ${ui.b(bank.name)}…`);
   await sv.createOrder(client, amount, bank.id);
 }
 

@@ -109,18 +109,13 @@ export function takenText(order, acc, who) {
 
 export const requisites = (tgId, order, acc) =>
   html(tgId, [
-    `💳 ${b(`Реквизиты для оплаты · заявка №${order.id}`)}`,
+    `💳 ${b(`Заявка №${order.id} · ${formatAmount(order.amount).replace(/,00$/, '')} ₽`)}`,
     '',
-    `Сумма: ${b(rub(order.amount))}`,
-    `Телефон (СБП): ${phoneCopy(acc.phone10)}`,
-    `Банк: ${b(acc.bank_name)}`,
+    `${esc(acc.bank_name)}, СБП: ${phoneCopy(acc.phone10)}`,
     `Получатель: ${b(acc.payee_name)}`,
-    acc.payee_inn ? `ИНН: ${code(acc.payee_inn)}` : null,
     '',
-    `⚠️ Перед оплатой убедитесь, что банк показывает получателя ${b(acc.payee_name)}. Если имя другое — не платите и напишите сюда.`,
-    '',
-    `📎 После оплаты пришлите сюда чек: PDF или скриншот. На это ${RECEIPT_TIMEOUT_MIN} мин.`,
-  ].filter((x) => x !== null).join('\n'));
+    `Платите, только если банк показывает этого получателя. Потом пришлите сюда чек (PDF или скрин) в течение ${RECEIPT_TIMEOUT_MIN} мин.`,
+  ].join('\n'));
 
 // ---------- чек: ручная проверка командой ----------
 

@@ -379,10 +379,59 @@ async function scrClients(user) {
 
 const ORDER_SHORT = (o) => `${STATUS_ICON[o.status] || '•'} №${o.id} · ${esc(formatAmount(o.amount))} ₽ · ${esc(o.status)} · ${esc(ui.dateTime(o.created_at).slice(0, 10))}`;
 
+const myClient = (user) => q.get('SELECT * FROM clients WHERE tg_id = :t AND active = 1', { ':t': user });
+
+/** Короткий профиль клиента: итог, ожидающая выплата, кошелёк. Подробности за кнопками. */
+async function scrClientProfile(user, client) {
+  const person = await q.get('SELECT name FROM people WHERE tg_id = :t', { ':t': user });
+  const sum = await q.get('SELECT COALESCE(SUM(amount), 0) AS s FROM orders WHERE client_id = :c AND status = :acc', { ':c': client.id, ':acc': S.accepted });
+  const got = await sv.usdtReceived(client.id);
+  const unpaid = (await sv.unpaidOrders(client.id)).reduce((x, o) => x + Number(sv.usdtDue(o) || 0), 0);
+  const w = await sv.walletOf(client.id);
+  const rub = `${formatAmount(sum.s).replace(/,00$/, '')} ₽`;
+  return {
+    text: [
+      `🪪 ${b(person?.name || client.name)}`,
+      '',
+      `Обменяно: ${b(rub)} · получено ${b(`${got.toFixed(2)} USDT`)}`,
+      unpaid > 0 ? `💸 Ждёт выплаты: ${esc(unpaid.toFixed(2))} USDT` : null,
+      w ? `👛 ${sv.walletShort(w)}${w.label ? ` · ${esc(w.network)}` : ''}` : '👛 Кошелёк не указан — укажите, чтобы получать USDT',
+    ].filter((x) => x !== null).join('\n'),
+    markup: kb([[btn('📋 Заявки', 'm:my'), btn(w ? '👛 Кошелёк' : '👛 Указать кошелёк', w ? 'm:mw' : 'i:wal')]]),
+  };
+}
+
+async function scrMyOrders(user) {
+  const client = await myClient(user);
+  need(client);
+  const last = await q.all('SELECT * FROM orders WHERE client_id = :c ORDER BY id DESC LIMIT 10', { ':c': client.id });
+  const paid = new Map((await q.all('SELECT order_id, usdt FROM payouts WHERE client_id = :c', { ':c': client.id })).map((r) => [r.order_id, r.usdt]));
+  const line = (o) => `№${o.id} · ${esc(formatAmount(o.amount).replace(/,00$/, ''))} ₽ · ${paid.has(o.id) ? `💸 ${esc(paid.get(o.id))} USDT` : o.status === S.accepted ? 'ждёт выплаты' : esc(o.status.toLowerCase())}`;
+  return {
+    text: [`📋 ${b('Последние заявки')}`, '', ...(last.length ? last.map(line) : ['Заявок пока нет.'])].join('\n'),
+    markup: kb([back(`m:pf:${user}`)]),
+  };
+}
+
+async function scrMyWallet(user) {
+  const client = await myClient(user);
+  need(client);
+  const w = await sv.walletOf(client.id);
+  if (!w) return { text: '👛 Кошелёк не указан.', markup: kb([[btn('👛 Указать кошелёк USDT', 'i:wal')], back(`m:pf:${user}`)]) };
+  return {
+    text: `👛 ${b(w.label || 'Кошелёк')} · ${esc(w.network)}\n${code(w.address)}`,
+    markup: kb([[btn('✏️ Изменить', 'i:wal'), btn('🏷 Название', 'i:walname')], back(`m:pf:${user}`)]),
+  };
+}
+
 /** Профиль пользователя. Свой видит каждый, чужой — сотрудник сети и руководитель своего саппорта. */
 export async function scrProfile(viewer, tgId) {
   const admin = isAdmin(viewer);
   const self = viewer === tgId;
+  if (self && !admin && !(await isStaff(tgId))) {
+    const c = await myClient(tgId);
+    if (c) return scrClientProfile(tgId, c);
+  }
   let clientUnpaid = [];
   let wallet = null;
   const memberships = await q.all('SELECT m.*, e.name AS ex_name FROM team_members m JOIN exchangers e ON e.id = m.exchanger_id WHERE m.tg_id = :t ORDER BY e.priority, e.id', { ':t': tgId });
@@ -815,6 +864,8 @@ async function screen(user, name, x) {
       return scrProfile(user, (await byId('clients', o.client_id)).tg_id);
     }
     case 'po': return scrPayout(user, Number(x));
+    case 'my': return scrMyOrders(user);
+    case 'mw': return scrMyWallet(user);
     default: return null;
   }
 }

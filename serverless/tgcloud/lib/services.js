@@ -307,7 +307,7 @@ export async function handleReceipt(order, file, bytes) {
 
   await ui.teamReceipt(d.exchanger.chat_id, d, file, notes);
   if (dup) await ui.toAdmins(`⚠️ По заявке №${order.id} прислали чек, который уже был по заявке №${dup.order_id}. Решение за командой «${ui.esc(d.exchangerName)}».`);
-  await ui.toClient(d.client.tg_id, `📨 Чек по ${ui.b(`заявке №${order.id}`)} передан обменнику. Как только он подтвердит поступление денег, я напишу.`);
+  await ui.toClient(d.client.tg_id, '📨 Чек получен. Ждём, когда обменник подтвердит оплату.');
   return checks;
 }
 
@@ -331,14 +331,14 @@ export async function teamConfirm(order, tgId, received) {
   if (received) {
     await setStatus(order, S.accepted);
     await audit(tgId, 'payment_confirmed', 'order', order.id);
-    await ui.toClient(client.tg_id, `✅ ${ui.b(`Заявка №${order.id} принята`)}: обменник подтвердил поступление ${ui.esc(ui.rub(order.amount))}. Когда USDT будут отправлены, я сообщу.${await walletHint(client)}`);
+    await ui.toClient(client.tg_id, await acceptedText(order, client));
     await payoutDue(order);
   } else {
     await setStatus(order, S.adminReview);
     await audit(tgId, 'payment_not_received', 'order', order.id);
     const d = await orderDetails(order);
     await ui.adminReview(d, receiptFile(r), 'команда обменника не видит поступления');
-    await ui.toClient(client.tg_id, `🔎 По ${ui.b(`заявке №${order.id}`)} обменник пока не видит поступления. Сотрудник сети проверит и напишет вам.`);
+    await ui.toClient(client.tg_id, '🔎 Обменник пока не видит оплату. Сотрудник сети проверит и напишет вам.');
   }
   return null;
 }
@@ -352,7 +352,7 @@ export async function adminDecide(order, adminId, accept) {
   if (accept) {
     await setStatus(order, S.accepted);
     if (ex?.chat_id) await ui.toChat(ex.chat_id, `✅ Сотрудник сети принял чек по ${ui.b(`заявке №${order.id}`)}.`);
-    await ui.toClient(client.tg_id, `✅ ${ui.b(`Заявка №${order.id} принята`)}. Когда USDT будут отправлены, я сообщу.${await walletHint(client)}`);
+    await ui.toClient(client.tg_id, await acceptedText(order, client));
     await payoutDue(order);
   } else {
     await setStatus(order, S.rejected);
@@ -678,16 +678,10 @@ export async function confirmPayout(order, actor, usdt = null, tx = null) {
   }
   await audit(actor, 'payout_confirmed', 'order', order.id, { usdt: amount, tx: hash });
   const client = await byId('clients', order.client_id);
-  const total = await usdtReceived(order.client_id);
   await ui.toClient(client.tg_id, [
-    `💸 ${ui.b(`Выплата по заявке №${order.id}`)}`,
-    '',
-    `Отправлено: ${ui.b(`${amount} USDT`)}`,
-    wallet ? `На кошелёк: ${walletHtml(wallet)}` : null,
-    hash ? `Хеш транзакции: ${ui.code(hash)}` : null,
-    '',
-    `Всего вы получили: ${ui.esc(total.toFixed(2))} USDT. Подробности — в профиле.`,
-  ].filter((x) => x !== null).join('\n'));
+    `💸 ${ui.b(`Отправлено ${amount} USDT`)}${wallet ? ` на ${walletShort(wallet)}` : ''}`,
+    `Заявка №${order.id}${hash ? ` · хеш ${ui.code(hash)}` : ''}`,
+  ].join('\n'));
   const ex = order.exchanger_id ? await byId('exchangers', order.exchanger_id) : null;
   if (ex?.chat_id) await ui.toChat(ex.chat_id, `💸 Выплата по ${ui.b(`заявке №${order.id}`)} подтверждена: ${ui.esc(amount)} USDT.`);
   return { usdt: amount, tx: hash };
@@ -748,7 +742,16 @@ export async function setWallet(client, network, address) {
   }
 }
 
-/** Напоминание указать кошелёк, если его нет. */
-export async function walletHint(client) {
-  return (await walletOf(client.id)) ? '' : `\n\n👛 Укажите кошелёк USDT для выплаты: ${ui.b('🪪 Профиль')} → «Указать кошелёк».`;
+/** Кошелёк коротко: название или «TRC20 TQrZ…Z9xYq». HTML. */
+export const walletShort = (w) => (w.label ? ui.esc(w.label) : `${ui.esc(w.network)} ${ui.code(`${w.address.slice(0, 4)}…${w.address.slice(-5)}`)}`);
+
+/** Клиенту: оплата подтверждена, куда придут USDT. */
+export async function acceptedText(order, client) {
+  const w = await walletOf(client.id);
+  const u = usdtDue(order);
+  const sum = u ? ` ${ui.b(`≈${u} USDT`)}` : ' USDT';
+  return w
+    ? `✅ Оплата подтверждена. Отправим${sum} на ${walletShort(w)}.`
+    : `✅ Оплата подтверждена. Чтобы получить${sum}, укажите кошелёк: ${ui.b('🪪 Профиль')} → «Кошелёк».`;
 }
+

@@ -30,7 +30,7 @@ test('первая по приоритету команда берёт заяв�
   assert.equal(o.status, S.issued);
   assert.equal(o.rate, '95.50');
   assert.equal(o.issued_phone10, '9123456789');
-  assert.ok(sent((c) => c.method === 'sendMessage' && c.chat_id === 500 && c.text.includes('Реквизиты')).length);
+  assert.ok(sent((c) => c.method === 'sendMessage' && c.chat_id === 500 && c.text.includes('СБП: <code>+79123456789</code>')).length);
   assert.equal(await sv.takeOrder(id, w.a1, 11, -1001), 'taken');
 });
 
@@ -91,7 +91,7 @@ test('чек уходит команде, команда подтверждае�
   assert.equal(await sv.teamConfirm(await order(o.id), 21, true), 'Вы не в команде этого обменника.');
   assert.equal(await sv.teamConfirm(await order(o.id), 11, true), null);
   assert.equal((await order(o.id)).status, S.accepted);
-  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('принята')).length);
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Оплата подтверждена')).length);
 });
 
 test('чек, где сумма не совпадает, всё равно проверяет команда', async () => {
@@ -338,6 +338,7 @@ test('экраны заявок, банков и клиентов открыва
 
 // ---------- роль по @username ----------
 
+const myProf = () => calls.filter((c) => c.chat_id === 500 && c.text?.startsWith('🪪 <b>')).at(-1);
 const pmu = (id, text, username) => ({ message_id: 1, from: { id, is_bot: false, first_name: 'Дима', username }, chat: { id, type: 'private' }, text });
 
 test('роль по @username: человек ещё не писал боту — включится при первом сообщении', async () => {
@@ -393,11 +394,13 @@ test('профиль клиента: кнопка, статистика, акт�
   await sv.teamConfirm(await order(o.id), 11, true);
   await issued(250000);
   await onMessage(msg(500, '🪪 Профиль'));
-  const p = calls.filter((c) => c.chat_id === 500 && c.text?.includes('Мой профиль')).at(-1);
-  assert.match(p.text, /Заявок: 2, успешных: 1/);
-  assert.match(p.text, /Обменяно: <b>1 000,00 ₽<\/b>/);
-  assert.match(p.text, /Сейчас: <b>заявка №\d+<\/b> · реквизиты выданы/);
+  const p = myProf();
+  assert.match(p.text, /Обменяно: <b>1 000 ₽<\/b>/);
+  assert.ok(p.text.split('\n').length <= 6); // коротко
   assert.ok(!buttons(p).some((x) => x.callback_data.startsWith('a:')));
+  await onCallback(cbm(500, 'm:my'));
+  assert.match(lastEdit().text, /№2 · 2 500 ₽ · реквизиты выданы/);
+  assert.match(lastEdit().text, /№1 · 1 000 ₽ · ждёт выплаты/);
   // приветствие клиента приносит кнопку профиля
   await onMessage(msg(500, '/start'));
   assert.ok(calls.some((c) => c.chat_id === 500 && c.reply_markup?.keyboard?.[0]?.[0]?.text === '🪪 Профиль'));
@@ -460,9 +463,9 @@ test('принятая заявка → карточка выплаты у се�
   const p = await sv.payoutOf(o.id);
   assert.equal(p.usdt, '162.30');
   assert.equal(p.confirmed_by, 1);
-  const note = calls.filter((c) => c.chat_id === 500 && c.text?.includes('Выплата по заявке')).at(-1);
-  assert.match(note.text, /Отправлено: <b>162\.30 USDT<\/b>/);
-  assert.match(note.text, /Всего вы получили: 162\.30 USDT/);
+  const note = calls.filter((c) => c.chat_id === 500 && c.text?.includes('Отправлено')).at(-1);
+  assert.match(note.text, /<b>Отправлено 162\.30 USDT<\/b>/);
+  assert.match(note.text, new RegExp(`Заявка №${o.id}`));
   assert.match(lastEdit().text, /Выплачено 162\.30 USDT/);
   // повторно нельзя
   await assert.rejects(() => sv.confirmPayout(o, 1), /уже подтверждена/);
@@ -484,12 +487,12 @@ test('выплата с другой суммой и хешем через вв�
   assert.equal(p.tx, '0xdeadbeef');
   assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('<code>0xdeadbeef</code>')).length);
   await onMessage(msg(500, '🪪 Профиль'));
-  const prof = calls.filter((c) => c.chat_id === 500 && c.text?.includes('Мой профиль')).at(-1);
-  assert.match(prof.text, /Обменяно: <b>3 000,00 ₽<\/b>/);
-  assert.match(prof.text, /Получено USDT: <b>10\.50<\/b>/);
-  assert.match(prof.text, /Ждёт выплаты: 1 заявка/);
-  assert.match(prof.text, new RegExp(`№${o1.id} .* · 💸 выплачено`));
-  assert.match(prof.text, new RegExp(`№${o2.id} .* · ждёт выплаты`));
+  const prof = myProf();
+  assert.match(prof.text, /Обменяно: <b>3 000 ₽<\/b> · получено <b>10\.50 USDT<\/b>/);
+  assert.match(prof.text, /Ждёт выплаты: 20\.94 USDT/);
+  await onCallback(cbm(500, 'm:my'));
+  assert.match(lastEdit().text, new RegExp(`№${o1.id} · 1 000 ₽ · 💸 10\\.5 USDT`));
+  assert.match(lastEdit().text, new RegExp(`№${o2.id} · 2 000 ₽ · ждёт выплаты`));
 });
 
 test('выплата по непринятой заявке запрещена; фильтр «К выплате»', async () => {
@@ -537,8 +540,8 @@ const EVM = '0x52908400098527886E0F7030069857D2E4169EE7';
 
 test('клиент указывает кошелёк TRC20 в профиле, админ видит его в выплате', async () => {
   await onMessage(msg(500, '🪪 Профиль'));
-  let p = calls.filter((c) => c.chat_id === 500 && c.text?.includes('Мой профиль')).at(-1);
-  assert.match(p.text, /Кошелёк для выплат: <b>не указан<\/b>/);
+  let p = myProf();
+  assert.match(p.text, /Кошелёк не указан/);
   assert.ok(buttons(p).some((x) => x.callback_data === 'i:wal'));
   await onCallback(cbm(500, 'i:wal'));
   await onMessage(msg(500, 'мой кошелёк'));
@@ -547,15 +550,17 @@ test('клиент указывает кошелёк TRC20 в профиле, а
   assert.equal((await sv.walletOf(w.client)).network, 'TRC20');
   assert.equal(await db.get('SELECT id FROM orders'), null); // адрес не стал заявкой
   await onMessage(msg(500, '🪪 Профиль'));
-  p = calls.filter((c) => c.chat_id === 500 && c.text?.includes('Мой профиль')).at(-1);
-  assert.match(p.text, new RegExp(`<b>TRC20</b>\\n<code>${TRON}</code>`));
+  p = myProf();
+  assert.match(p.text, /👛 TRC20 <code>TQrZ…Z9xYq<\/code>/);
+  await onCallback(cbm(500, 'm:mw'));
+  assert.match(lastEdit().text, new RegExp(`TRC20\\n<code>${TRON}</code>`));
   // выплата: адрес в карточке, в уведомлении и в записи
   const o = await accepted();
   const card = calls.filter((c) => c.chat_id === 1 && c.text?.includes('К выплате')).at(-1);
   assert.match(card.text, new RegExp(`Кошелёк: <b>TRC20</b> <code>${TRON}</code>`));
   await sv.confirmPayout(o, 1);
   assert.equal((await sv.payoutOf(o.id)).wallet, `TRC20 ${TRON}`);
-  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes(`На кошелёк: <b>TRC20</b> <code>${TRON}</code>`)).length);
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('на TRC20 <code>TQrZ…Z9xYq</code>')).length);
   // админ видит кошелёк в профиле клиента
   await onCallback(cbm(1, 'm:pf:500'));
   assert.match(lastEdit().text, new RegExp(TRON));
@@ -564,7 +569,7 @@ test('клиент указывает кошелёк TRC20 в профиле, а
 
 test('адрес 0x: клиент выбирает сеть; без кошелька — напоминание и предупреждение админу', async () => {
   const o = await accepted();
-  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Укажите кошелёк USDT')).length);
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('укажите кошелёк')).length);
   assert.match(calls.filter((c) => c.chat_id === 1 && c.text?.includes('К выплате')).at(-1).text, /не указал кошелёк/);
   await onCallback(cbm(500, 'i:wal'));
   await onMessage(msg(500, EVM));
@@ -665,9 +670,9 @@ test('клиент называет кошелёк, название видно 
   await onMessage(msg(500, 'Binance'));
   assert.equal((await sv.walletOf(w.client)).label, 'Binance');
   await onMessage(msg(500, '🪪 Профиль'));
-  const p = calls.filter((c) => c.chat_id === 500 && c.text?.includes('Мой профиль')).at(-1);
-  assert.match(p.text, /«Binance» · <b>TRC20<\/b>/);
-  assert.ok(buttons(p).some((x) => x.callback_data === 'i:walname'));
+  assert.match(myProf().text, /👛 Binance · TRC20/);
+  await onCallback(cbm(500, 'm:mw'));
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === 'i:walname'));
   // новый адрес сбрасывает название, а заявка вместо названия остаётся заявкой
   await onCallback(cbm(500, 'i:wal'));
   await onMessage(msg(500, 'TXYZ8tKfjL2kK1j3SS1uWpV6a1hX3Z9xYq'));
