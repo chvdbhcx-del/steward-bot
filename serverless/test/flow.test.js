@@ -679,3 +679,14 @@ test('клиент называет кошелёк, название видно 
   assert.equal((await sv.walletOf(w.client)).label, 'Основной');
   await assert.rejects(sv.setWalletLabel(await client(), 'x'.repeat(40)), /32/);
 });
+
+test('чек PDF без mime_type (по имени файла) принимается так же, как скриншот', async () => {
+  await onMessage(msg(500, '1000\nСбер'));
+  await sv.takeOrder(1, w.a1, 11, -1001);
+  await onMessage(msg(500, undefined, undefined, { document: { file_id: 'D2', file_name: 'чек.docx', mime_type: 'application/msword', file_size: 3000 } }));
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('PDF, скриншот или фото')).length);
+  files.set('D1', fixture('ok_sber_1000.pdf'));
+  await onMessage(msg(500, undefined, undefined, { document: { file_id: 'D1', file_unique_id: 'd1', file_name: 'чек.pdf', mime_type: 'application/octet-stream', file_size: 3000 } }));
+  assert.equal((await order(1)).status, S.receiptReceived);
+  assert.ok(sent((c) => c.method === 'sendDocument' && c.chat_id === -1001).length);
+});

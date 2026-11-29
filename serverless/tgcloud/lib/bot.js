@@ -97,7 +97,8 @@ function receiptFile(msg) {
   }
   const d = msg.document;
   if (!d) return null;
-  const isPdf = d.mime_type === 'application/pdf';
+  // Некоторые клиенты Telegram шлют PDF без mime_type или как octet-stream
+  const isPdf = d.mime_type === 'application/pdf' || /\.pdf$/i.test(d.file_name || '');
   if (!isPdf && !String(d.mime_type || '').startsWith('image/')) return { bad: true };
   return { fileId: d.file_id, uniqueId: d.file_unique_id, kind: 'document', size: d.file_size || 0, isPdf };
 }
