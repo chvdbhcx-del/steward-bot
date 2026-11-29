@@ -194,6 +194,7 @@ export async function onMessage(msg) {
   }
   if (!client) return;
   if (msg.text === menu.PROFILE_BUTTON || c?.cmd === 'profile') return menu.sendProfile(msg.chat.id, me);
+  if (!c && msg.text && (await menu.handleInput(msg))) return; // ввод кошелька
 
   const file = receiptFile(msg);
   if (file) {
@@ -244,7 +245,7 @@ export async function onCallback(cb) {
   const user = cb.from.id;
   const who = sv.displayName(cb.from);
 
-  if (['m', 'a', 'i', 'bk', 'x'].includes(kind)) return menu.onMenuCallback(cb, parts);
+  if (['m', 'a', 'i', 'bk', 'wn', 'x'].includes(kind)) return menu.onMenuCallback(cb, parts);
 
   if (kind === 'tk') {
     const r = await sv.takeOrder(id, Number(y), user, cb.message.chat.id, who);

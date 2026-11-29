@@ -530,6 +530,57 @@ test('сообщение в непривязанном чате — бот вы�
   assert.ok(!calls.some((c) => c.method === 'leaveChat' && c.chat_id === -1001));
 });
 
+// ---------- кошелёк USDT ----------
+
+const TRON = 'TQrZ8tKfjL2kK1j3SS1uWpV6a1hX3Z9xYq';
+const EVM = '0x52908400098527886E0F7030069857D2E4169EE7';
+
+test('клиент указывает кошелёк TRC20 в профиле, админ видит его в выплате', async () => {
+  await onMessage(msg(500, '🪪 Профиль'));
+  let p = calls.filter((c) => c.chat_id === 500 && c.text?.includes('Мой профиль')).at(-1);
+  assert.match(p.text, /Кошелёк для выплат: <b>не указан<\/b>/);
+  assert.ok(buttons(p).some((x) => x.callback_data === 'i:wal'));
+  await onCallback(cbm(500, 'i:wal'));
+  await onMessage(msg(500, 'мой кошелёк'));
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Не похоже на адрес')).length);
+  await onMessage(msg(500, TRON));
+  assert.equal((await sv.walletOf(w.client)).network, 'TRC20');
+  assert.equal(await db.get('SELECT id FROM orders'), null); // адрес не стал заявкой
+  await onMessage(msg(500, '🪪 Профиль'));
+  p = calls.filter((c) => c.chat_id === 500 && c.text?.includes('Мой профиль')).at(-1);
+  assert.match(p.text, new RegExp(`<b>TRC20</b>\\n<code>${TRON}</code>`));
+  // выплата: адрес в карточке, в уведомлении и в записи
+  const o = await accepted();
+  const card = calls.filter((c) => c.chat_id === 1 && c.text?.includes('К выплате')).at(-1);
+  assert.match(card.text, new RegExp(`Кошелёк: <b>TRC20</b> <code>${TRON}</code>`));
+  await sv.confirmPayout(o, 1);
+  assert.equal((await sv.payoutOf(o.id)).wallet, `TRC20 ${TRON}`);
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes(`На кошелёк: TRC20 <code>${TRON}</code>`)).length);
+  // админ видит кошелёк в профиле клиента
+  await onCallback(cbm(1, 'm:pf:500'));
+  assert.match(lastEdit().text, new RegExp(TRON));
+  assert.ok(!buttons(lastEdit()).some((x) => x.callback_data === 'i:wal'));
+});
+
+test('адрес 0x: клиент выбирает сеть; без кошелька — напоминание и предупреждение админу', async () => {
+  const o = await accepted();
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Укажите кошелёк USDT')).length);
+  assert.match(calls.filter((c) => c.chat_id === 1 && c.text?.includes('К выплате')).at(-1).text, /не указал кошелёк/);
+  await onCallback(cbm(500, 'i:wal'));
+  await onMessage(msg(500, EVM));
+  const pick = calls.filter((c) => c.chat_id === 500 && c.text?.includes('двух сетей')).at(-1);
+  assert.deepEqual(buttons(pick).map((x) => x.callback_data), ['wn:ERC20', 'wn:BEP20', 'x']);
+  await onCallback(cbm(500, 'wn:BEP20'));
+  const wl = await sv.walletOf(w.client);
+  assert.equal(wl.network, 'BEP20');
+  assert.equal(wl.address, EVM);
+  // смена кошелька при невыплаченной заявке — сеть уведомлена
+  await onCallback(cbm(500, 'i:wal'));
+  await onMessage(msg(500, TRON));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('сменил кошелёк')).length);
+  assert.ok(o);
+});
+
 test('отмена ввода', async () => {
   await onCallback(cbm(10, `i:rate:${w.ex1}`));
   await onCallback(cbm(10, 'x'));

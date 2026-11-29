@@ -174,6 +174,16 @@ export const payouts = table('payouts', {
   clientId: integer('client_id').notNull(),
   usdt: text('usdt').notNull(), // строкой, «157.07»
   tx: text('tx'), // хеш транзакции, если указан
+  wallet: text('wallet'), // кошелёк клиента на момент выплаты, «TRC20 T…»
   confirmedBy: integer('confirmed_by').notNull(),
   confirmedAt: integer('confirmed_at').notNull(),
 }, (t) => ({ clientIdx: index('idx_payouts_client').on(t.clientId) }));
+
+// Кошелёк USDT клиента для выплат. Клиент указывает его сам в профиле.
+export const wallets = table('wallets', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  clientId: integer('client_id').notNull().unique(),
+  network: text('network').notNull(), // TRC20 | ERC20 | BEP20
+  address: text('address').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});

@@ -305,7 +305,7 @@ export async function teamConfirm(order, tgId, received) {
   if (received) {
     await setStatus(order, S.accepted);
     await audit(tgId, 'payment_confirmed', 'order', order.id);
-    await ui.toClient(client.tg_id, `✅ ${ui.b(`Заявка №${order.id} принята`)}: обменник подтвердил поступление ${ui.esc(ui.rub(order.amount))}. Когда USDT будут отправлены, я сообщу.`);
+    await ui.toClient(client.tg_id, `✅ ${ui.b(`Заявка №${order.id} принята`)}: обменник подтвердил поступление ${ui.esc(ui.rub(order.amount))}. Когда USDT будут отправлены, я сообщу.${await walletHint(client)}`);
     await payoutDue(order);
   } else {
     await setStatus(order, S.adminReview);
@@ -326,7 +326,7 @@ export async function adminDecide(order, adminId, accept) {
   if (accept) {
     await setStatus(order, S.accepted);
     if (ex?.chat_id) await ui.toChat(ex.chat_id, `✅ Сотрудник сети принял чек по ${ui.b(`заявке №${order.id}`)}.`);
-    await ui.toClient(client.tg_id, `✅ ${ui.b(`Заявка №${order.id} принята`)}. Когда USDT будут отправлены, я сообщу.`);
+    await ui.toClient(client.tg_id, `✅ ${ui.b(`Заявка №${order.id} принята`)}. Когда USDT будут отправлены, я сообщу.${await walletHint(client)}`);
     await payoutDue(order);
   } else {
     await setStatus(order, S.rejected);
@@ -584,6 +584,7 @@ export const unpaidOrders = (clientId) =>
 export async function payoutText(order) {
   const d = await orderDetails(order);
   const uname = (await q.get('SELECT username FROM people WHERE tg_id = :t', { ':t': d.client.tg_id }))?.username;
+  const wallet = await walletOf(d.client.id);
   return [
     `💸 ${ui.b(`К выплате · заявка №${order.id}`)}`,
     '',
@@ -591,6 +592,7 @@ export async function payoutText(order) {
     `🪙 К выплате: ${ui.b(`${usdtDue(order) ?? '—'} USDT`)}`,
     `👤 Клиент: ${ui.esc(d.client.name)}${uname ? ` · @${ui.esc(uname)}` : ''} · ID ${ui.code(d.client.tg_id)}`,
     `🏪 Обменник: ${ui.esc(d.exchangerName)}`,
+    wallet ? `👛 Кошелёк: ${ui.b(wallet.network)} ${ui.code(wallet.address)}` : '⚠️ Клиент не указал кошелёк USDT. Попросите указать его в профиле.',
     '',
     'Когда USDT отправлены клиенту, подтвердите выплату — клиенту придёт уведомление.',
   ].join('\n');
@@ -623,8 +625,9 @@ export async function confirmPayout(order, actor, usdt = null, tx = null) {
   const amount = String(usdt ?? usdtDue(order) ?? '').replace(',', '.');
   if (!USDT_RE.test(amount) || !(Number(amount) > 0)) throw new UserError('Сумма USDT указана неверно. Пример: 157.07');
   const hash = tx ? String(tx).trim().slice(0, 120) : null;
+  const wallet = await walletOf(order.client_id);
   try {
-    await insert('payouts', { order_id: order.id, client_id: order.client_id, usdt: amount, tx: hash, confirmed_by: actor, confirmed_at: now() });
+    await insert('payouts', { order_id: order.id, client_id: order.client_id, usdt: amount, tx: hash, wallet: walletLabel(wallet), confirmed_by: actor, confirmed_at: now() });
   } catch (e) {
     throw new UserError('Выплата по этой заявке уже подтверждена.');
   }
@@ -635,6 +638,7 @@ export async function confirmPayout(order, actor, usdt = null, tx = null) {
     `💸 ${ui.b(`Выплата по заявке №${order.id}`)}`,
     '',
     `Отправлено: ${ui.b(`${amount} USDT`)}`,
+    wallet ? `На кошелёк: ${ui.esc(wallet.network)} ${ui.code(wallet.address)}` : null,
     hash ? `Хеш транзакции: ${ui.code(hash)}` : null,
     '',
     `Всего вы получили: ${ui.esc(total.toFixed(2))} USDT. Подробности — в профиле.`,
@@ -648,4 +652,45 @@ export async function confirmPayout(order, actor, usdt = null, tx = null) {
 export async function usdtReceived(clientId) {
   const rows = await q.all('SELECT usdt FROM payouts WHERE client_id = :c', { ':c': clientId });
   return rows.reduce((x, r) => x + Number(r.usdt), 0);
+}
+
+// ---------- кошелёк USDT клиента ----------
+
+export const NETWORKS = ['TRC20', 'ERC20', 'BEP20'];
+
+/**
+ * Разбор адреса: TRON (T…, 34 символа base58) → TRC20;
+ * 0x + 40 hex → EVM, сеть (ERC20 или BEP20) выбирает клиент.
+ * Возвращает { network } | { evm: true } | null.
+ */
+export function parseWallet(raw) {
+  const a = String(raw || '').trim();
+  if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(a)) return { network: 'TRC20', address: a };
+  if (/^0x[0-9a-fA-F]{40}$/.test(a)) return { evm: true, address: a };
+  return null;
+}
+
+export const walletOf = (clientId) => q.get('SELECT * FROM wallets WHERE client_id = :c', { ':c': clientId });
+export const walletLabel = (w) => (w ? `${w.network} ${w.address}` : null);
+
+export async function setWallet(client, network, address) {
+  if (!NETWORKS.includes(network)) throw new UserError('Неизвестная сеть.');
+  const p = parseWallet(address);
+  if (!p || (p.network && p.network !== network) || (p.evm && network === 'TRC20')) throw new UserError('Адрес не подходит для этой сети.');
+  const old = await walletOf(client.id);
+  await q.run(
+    `INSERT INTO wallets (client_id, network, address, updated_at) VALUES (:c, :n, :a, :t)
+     ON CONFLICT(client_id) DO UPDATE SET network = excluded.network, address = excluded.address, updated_at = excluded.updated_at`,
+    { ':c': client.id, ':n': network, ':a': p.address, ':t': now() },
+  );
+  await audit(client.tg_id, old ? 'wallet_changed' : 'wallet_set', 'client', client.id, { old: walletLabel(old), new: `${network} ${p.address}` });
+  // Если есть невыплаченные заявки, сеть должна знать о смене кошелька
+  if (old && (await unpaidOrders(client.id)).length) {
+    await ui.toAdmins(`👛 Клиент ${ui.b(client.name)} (ID ${ui.code(client.tg_id)}) сменил кошелёк при невыплаченных заявках:\nбыло ${ui.code(walletLabel(old))}\nстало ${ui.code(`${network} ${p.address}`)}`);
+  }
+}
+
+/** Напоминание указать кошелёк, если его нет. */
+export async function walletHint(client) {
+  return (await walletOf(client.id)) ? '' : `\n\n👛 Укажите кошелёк USDT для выплаты: ${ui.b('🪪 Профиль')} → «Указать кошелёк».`;
 }

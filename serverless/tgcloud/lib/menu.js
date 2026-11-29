@@ -382,6 +382,7 @@ export async function scrProfile(viewer, tgId) {
   const admin = isAdmin(viewer);
   const self = viewer === tgId;
   let clientUnpaid = [];
+  let wallet = null;
   const memberships = await q.all('SELECT m.*, e.name AS ex_name FROM team_members m JOIN exchangers e ON e.id = m.exchanger_id WHERE m.tg_id = :t ORDER BY e.priority, e.id', { ':t': tgId });
   // Коллеги по команде видят профили друг друга
   let leadOf = [];
@@ -432,12 +433,14 @@ export async function scrProfile(viewer, tgId) {
     const active = await q.get('SELECT * FROM orders WHERE client_id = :c AND status IN (:a, :b, :r, :v) ORDER BY id DESC', { ':c': client.id, ':a': S.awaiting, ':b': S.issued, ':r': S.receiptReceived, ':v': S.adminReview });
     const last = await q.all('SELECT * FROM orders WHERE client_id = :c ORDER BY id DESC LIMIT 5', { ':c': client.id });
     const usdtGot = await sv.usdtReceived(client.id);
+    wallet = await sv.walletOf(client.id);
     const unpaid = await sv.unpaidOrders(client.id);
     const unpaidUsdt = unpaid.reduce((x, o) => x + Number(sv.usdtDue(o) || 0), 0);
     lines.push('', b('Обмены'),
       `📋 Заявок: ${st.n}, успешных: ${st.ok}`,
       `💰 Обменяно: ${b(ui.rub(st.sum))}`,
       `🪙 Получено USDT: ${b(usdtGot.toFixed(2))}`,
+      wallet ? `👛 Кошелёк для выплат: ${b(wallet.network)}\n${code(wallet.address)}` : `👛 Кошелёк для выплат: ${b('не указан')}${self ? ' — укажите, чтобы получать USDT' : ''}`,
       unpaid.length ? `💸 Ждёт выплаты: ${unpaid.length} ${unpaid.length === 1 ? 'заявка' : 'заявки'} · ≈ ${esc(unpaidUsdt.toFixed(2))} USDT` : null,
       st.first ? `📅 Первая заявка: ${esc(ui.dateTime(st.first).slice(0, 10))}` : null,
       active ? `⏳ Сейчас: ${b(`заявка №${active.id}`)} · ${esc(active.status.toLowerCase())}` : null);
@@ -447,6 +450,7 @@ export async function scrProfile(viewer, tgId) {
   }
 
   const rows = [];
+  if (self && client && !memberships.length && !isAdmin(tgId)) rows.push([btn(wallet ? '✏️ Изменить кошелёк' : '👛 Указать кошелёк USDT', 'i:wal')]);
   if (admin) rows.push(...rows2(clientUnpaid.slice(0, 4).map((o) => btn(`💸 Выплата №${o.id} · ${sv.usdtDue(o)} USDT`, `m:po:${o.id}`))));
   if (admin && client && !memberships.length) rows.push([btn(client.active ? '⛔ Отключить клиента' : '✅ Включить клиента', `a:clt:${tgId}`)]);
   for (const m of memberships) {
@@ -467,7 +471,7 @@ async function scrPayout(user, orderId) {
   const done = await sv.payoutOf(o.id);
   if (done) {
     return {
-      text: `💸 ${b(`Заявка №${o.id}`)}\n\nВыплата подтверждена: ${b(`${done.usdt} USDT`)}${done.tx ? `\nХеш: ${code(done.tx)}` : ''}\n${esc(ui.dateTime(done.confirmed_at))}`,
+      text: `💸 ${b(`Заявка №${o.id}`)}\n\nВыплата подтверждена: ${b(`${done.usdt} USDT`)}${done.wallet ? `\nКошелёк: ${code(done.wallet)}` : ''}${done.tx ? `\nХеш: ${code(done.tx)}` : ''}\n${esc(ui.dateTime(done.confirmed_at))}`,
       markup: kb([[btn('🪪 Профиль клиента', `m:pfo:${o.id}`)], home()]),
     };
   }
@@ -497,6 +501,7 @@ const PROMPTS = {
   accedit: 'Пришлите новый номер телефона для СБП. Например: +7 912 345-67-89',
   banknew: 'Пришлите название банка. Синонимы можно добавить через «|», например:\nСбербанк | Сбер, СберБанк Онлайн',
   banksyn: 'Пришлите синонимы через запятую, например: Сбер, СберБанк Онлайн',
+  wal: 'Пришлите адрес кошелька USDT для выплат.\nTRC20 (TRON) начинается с T, ERC20 и BEP20 — с 0x.',
   po: 'Пришлите сумму USDT и, если есть, хеш транзакции через пробел. Например:\n157.07 0x3f2a…',
   find: 'Пришлите @username или Telegram ID пользователя.',
   mbr: 'Пришлите @username нового сотрудника команды (или его Telegram ID).',
@@ -511,6 +516,7 @@ async function startInput(cb, kind, data) {
   if (['prio', 'exnew', 'payee', 'banknew', 'banksyn', 'cloff', 'clon', 'mbrl', 'find', 'po'].includes(kind)) need(isAdmin(user));
   if (kind === 'accadd') { const p = await byId('payees', data.payee); need(p && (await sv.canManage(user, p.exchanger_id))); }
   if (kind === 'accedit') { const a = await sv.accountWithNames(data.acc); need(a && (await sv.canManage(user, a.exchanger_id))); }
+  if (kind === 'wal') need(await q.get('SELECT id FROM clients WHERE tg_id = :t AND active = 1', { ':t': user }));
   await saveDialog(user, kind, data, cb.message.message_id);
   await ui.edit(cb.message.chat.id, cb.message.message_id, `✍️ ${esc(PROMPTS[kind])}`, kb([[btn('✖ Отмена', 'x')]]));
 }
@@ -618,6 +624,23 @@ export async function handleInput(msg) {
         await clearDialog(user);
         return show(chat, null, await scrBanks(user)).then(() => true);
       }
+      case 'wal': {
+        const client = await q.get('SELECT * FROM clients WHERE tg_id = :t AND active = 1', { ':t': user });
+        need(client);
+        const p = sv.parseWallet(text);
+        if (!p) return retry(chat, d, 'Не похоже на адрес USDT. Проверьте и пришлите ещё раз.');
+        if (p.network) {
+          await sv.setWallet(client, p.network, p.address);
+          await clearDialog(user);
+          await ui.html(chat, `✅ Кошелёк сохранён: ${b(p.network)} ${code(p.address)}`);
+          return show(chat, null, await scrProfile(user, user)).then(() => true);
+        }
+        await saveDialog(user, 'wal_net', { address: p.address }, null);
+        await ui.html(chat, `Адрес ${code(p.address)} подходит для двух сетей. В какой сети отправлять USDT?`, {
+          reply_markup: kb([[btn('ERC20 (Ethereum)', 'wn:ERC20'), btn('BEP20 (BNB Chain)', 'wn:BEP20')], [btn('✖ Отмена', 'x')]]),
+        });
+        return true;
+      }
       case 'po': {
         const [amount, ...rest] = text.split(/\s+/);
         const o = await byId('orders', data.order);
@@ -653,8 +676,9 @@ export async function handleInput(msg) {
         return show(chat, null, await scrClients(user)).then(() => true);
       }
       default:
-        // Шаг ждёт кнопку (выбор банка), а пришёл текст
+        // Шаг ждёт кнопку (выбор банка или сети), а пришёл текст
         if (d.kind.endsWith('_bank')) { await bankPicker(chat, null, 'Выберите банк кнопкой ниже.'); return true; }
+        if (d.kind === 'wal_net') { await ui.html(chat, 'Выберите сеть кнопкой выше или нажмите «Отмена».'); return true; }
         await clearDialog(user);
         return false;
     }
@@ -790,6 +814,18 @@ export async function onMenuCallback(cb, parts) {
       return true;
     }
     if (kind === 'bk') { await pickBank(cb, Number(name)); return true; }
+    if (kind === 'wn') {
+      const d = await getDialog(user);
+      if (!d || d.kind !== 'wal_net') { await ui.answer(cb, 'Этот выбор уже не актуален.', true); return true; }
+      const client = await q.get('SELECT * FROM clients WHERE tg_id = :t AND active = 1', { ':t': user });
+      need(client);
+      const { address } = JSON.parse(d.data || '{}');
+      await sv.setWallet(client, name, address);
+      await clearDialog(user);
+      await ui.answer(cb, 'Кошелёк сохранён.');
+      await show(chat, cb.message.message_id, await scrProfile(user, user));
+      return true;
+    }
     if (kind === 'i') {
       const key = INPUT_KEYS[name];
       await startInput(cb, name, key ? { [key]: Number(x) } : {});
