@@ -337,6 +337,56 @@ test('экраны заявок, банков и клиентов открыва
   assert.match(lastEdit().text, /Всего: 1/);
 });
 
+// ---------- роль по @username ----------
+
+const pmu = (id, text, username) => ({ message_id: 1, from: { id, is_bot: false, first_name: 'Дима', username }, chat: { id, type: 'private' }, text });
+
+test('роль по @username: человек ещё не писал боту — включится при первом сообщении', async () => {
+  await onCallback(cbm(10, `i:mbr:${w.ex1}`));
+  await onMessage(msg(10, '@Dima_Support'));
+  const p = await db.get('SELECT * FROM pending_roles');
+  assert.equal(p.username, 'dima_support');
+  assert.equal(p.role, 'support');
+  assert.ok(sent((c) => c.chat_id === 10 && c.text?.includes('ещё не писал боту')).length);
+  await onCallback(cbm(10, `m:team:${w.ex1}`));
+  assert.match(lastEdit().text, /Ждут первого сообщения боту[\s\S]*@dima_support/);
+  // человек с другим username не получает роль
+  await onMessage(pmu(801, 'привет', 'someone_else'));
+  assert.equal(await db.get('SELECT * FROM team_members WHERE tg_id = 801'), null);
+  // нужный человек пишет боту
+  await onMessage(pmu(800, '/start', 'dima_SUPPORT'));
+  assert.equal((await db.get('SELECT role FROM team_members WHERE tg_id = 800')).role, 'support');
+  assert.equal(await db.get('SELECT * FROM clients WHERE tg_id = 800'), null);
+  assert.ok(sent((c) => c.chat_id === 800 && c.text?.includes('Вы в команде «Alpha»')).length);
+  assert.ok(sent((c) => c.chat_id === -1001 && c.text?.includes('теперь в команде')).length);
+  assert.ok((await db.get('SELECT used_by FROM pending_roles')).used_by === 800);
+});
+
+test('роль по @username: человек уже писал боту — роль сразу', async () => {
+  await onMessage(pmu(900, 'привет', 'known_user'));
+  assert.ok(await db.get('SELECT id FROM clients WHERE tg_id = 900'));
+  await onMessage(msg(1, `/member_add ${w.ex1} @known_user lead`));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text === 'Готово.').length);
+  assert.equal((await db.get('SELECT role FROM team_members WHERE tg_id = 900')).role, 'lead');
+  assert.equal((await db.get('SELECT active FROM clients WHERE tg_id = 900')).active, 0);
+  assert.equal(await db.get('SELECT * FROM pending_roles'), null);
+});
+
+test('роль по @username: права, формат, отмена, срок', async () => {
+  await assert.rejects(() => sv.grantRole(w.ex1, '@new_lead', 'lead', 10), /сотрудник сети/);
+  await assert.rejects(() => sv.grantRole(w.ex1, '@new_one', 'support', 11), sv.UserError);
+  await assert.rejects(() => sv.grantRole(w.ex1, 'не username', 'support', 10), /@username/);
+  await sv.grantRole(w.ex1, 't.me/later_guy', 'support', 10);
+  const p = await db.get('SELECT * FROM pending_roles');
+  assert.equal(p.username, 'later_guy');
+  await onCallback(cbm(10, `a:pdel:${p.id}`));
+  assert.equal(await db.get('SELECT * FROM pending_roles'), null);
+  await sv.grantRole(w.ex1, '@late_guy', 'support', 1);
+  await db.run('UPDATE pending_roles SET expires_at = 0');
+  await onMessage(pmu(950, '/start', 'late_guy'));
+  assert.equal(await db.get('SELECT * FROM team_members WHERE tg_id = 950'), null);
+});
+
 test('отмена ввода', async () => {
   await onCallback(cbm(10, `i:rate:${w.ex1}`));
   await onCallback(cbm(10, 'x'));

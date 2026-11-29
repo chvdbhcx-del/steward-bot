@@ -5,7 +5,7 @@ import { S } from './status.js';
 import { normName, formatPhone, payeeKind } from './normalize.js';
 import { checkPdf, sha256hex } from './receipt.js';
 import * as ui from './ui.js';
-import { OFFER_TIMEOUT_SEC, RECEIPT_TIMEOUT_MIN, AMOUNT_TOLERANCE_KOP, RECEIPT_AUTO_HINT, INVITE_TTL_HOURS, isAdmin } from './config.js';
+import { OFFER_TIMEOUT_SEC, RECEIPT_TIMEOUT_MIN, AMOUNT_TOLERANCE_KOP, RECEIPT_AUTO_HINT, INVITE_TTL_HOURS, PENDING_ROLE_TTL_HOURS, isAdmin } from './config.js';
 
 export class UserError extends Error {}
 
@@ -433,6 +433,95 @@ export async function acceptInvite(code, from) {
   await ui.toAdmins(text);
   if (inv.created_by && !isAdmin(inv.created_by)) await ui.html(inv.created_by, text);
   return { ex, role: inv.role };
+}
+
+// ---------- роль по Telegram ID или @username ----------
+
+/** «@Ivan_Petrov», «ivan_petrov», «t.me/ivan_petrov» → «ivan_petrov»; иначе null. */
+export function normUsername(raw) {
+  const s = String(raw || '').trim().replace(/^(https?:\/\/)?t\.me\//i, '');
+  const m = /^@?([a-z][a-z0-9_]{3,31})$/i.exec(s);
+  return m ? m[1].toLowerCase() : null;
+}
+
+async function checkGrant(exchangerId, role, actor) {
+  if (!['lead', 'support'].includes(role)) throw new UserError('Неизвестная роль.');
+  if (isAdmin(actor)) return;
+  if ((await memberRole(exchangerId, actor)) !== 'lead') throw new UserError('Добавлять сотрудников может руководитель команды.');
+  if (role !== 'support') throw new UserError('Руководителя назначает сотрудник сети.');
+}
+
+async function announceMember(ex, tgId, role, actor) {
+  const text = `👋 ${ui.b(await personName(tgId))} теперь в команде «${ui.esc(ex.name)}» (${ROLE[role]}).`;
+  if (ex.chat_id) await ui.toChat(ex.chat_id, text);
+  await ui.toAdmins(text);
+  if (actor && !isAdmin(actor) && actor !== tgId) await ui.html(actor, text);
+}
+
+/**
+ * Выдать роль по Telegram ID или @username.
+ * Если человек с таким username уже писал боту, роль выдаётся сразу.
+ * Иначе роль ждёт PENDING_ROLE_TTL_HOURS и включается, когда он напишет боту.
+ * Возвращает { status: 'added', tgId } или { status: 'pending', username }.
+ */
+export async function grantRole(exchangerId, who, role, actor) {
+  await checkGrant(exchangerId, role, actor);
+  const ex = await byId('exchangers', exchangerId);
+  if (!ex) throw new UserError('Обменник не найден.');
+  const raw = String(who || '').trim();
+  let tgId = /^\d{1,15}$/.test(raw) ? Number(raw) : null;
+  let username = null;
+  if (!tgId) {
+    username = normUsername(raw);
+    if (!username) throw new UserError('Нужен @username (от 5 символов: буквы, цифры, _) или числовой Telegram ID.');
+    const p = await q.get('SELECT tg_id FROM people WHERE LOWER(username) = :u ORDER BY seen_at DESC', { ':u': username });
+    tgId = p?.tg_id ?? null;
+  }
+  if (tgId) {
+    await setMember(ex.id, tgId, role, actor);
+    await announceMember(ex, tgId, role, actor);
+    return { status: 'added', tgId };
+  }
+  const t = now();
+  await q.run('DELETE FROM pending_roles WHERE username = :u AND exchanger_id = :e AND used_by IS NULL', { ':u': username, ':e': ex.id });
+  await insert('pending_roles', { username, exchanger_id: ex.id, role, created_by: actor, created_at: t, expires_at: t + PENDING_ROLE_TTL_HOURS * 3600 });
+  await audit(actor, 'role_pending', 'exchanger', ex.id, { username, role });
+  return { status: 'pending', username };
+}
+
+export const pendingOf = (exchangerId) =>
+  q.all('SELECT * FROM pending_roles WHERE exchanger_id = :e AND used_by IS NULL AND expires_at >= :t ORDER BY id', { ':e': exchangerId, ':t': now() });
+
+export async function cancelPending(p, actor) {
+  await checkGrant(p.exchanger_id, p.role, actor);
+  await q.run('DELETE FROM pending_roles WHERE id = :id AND used_by IS NULL', { ':id': p.id });
+  await audit(actor, 'role_pending_cancelled', 'exchanger', p.exchanger_id, { username: p.username });
+}
+
+/** Включить роли, ждущие этот @username. Возвращает список { ex, role }. */
+export async function activatePendingRoles(from) {
+  const u = normUsername(from?.username);
+  if (!u) return [];
+  const rows = await q.all('SELECT * FROM pending_roles WHERE username = :u AND used_by IS NULL AND expires_at >= :t ORDER BY id', { ':u': u, ':t': now() });
+  if (!rows.length) return [];
+  const busy = await q.get(
+    `SELECT o.id FROM orders o JOIN clients c ON c.id = o.client_id
+      WHERE c.tg_id = :t AND o.status IN (:a, :b, :c)`,
+    { ':t': from.id, ':a': S.awaiting, ':b': S.issued, ':c': S.receiptReceived },
+  );
+  if (busy) return []; // включим после завершения его заявки
+  const done = [];
+  for (const p of rows) {
+    const r = await q.run('UPDATE pending_roles SET used_by = :u, used_at = :t WHERE id = :id AND used_by IS NULL', { ':u': from.id, ':t': now(), ':id': p.id });
+    if (r.rowsAffected !== 1) continue;
+    const ex = await byId('exchangers', p.exchanger_id);
+    if (!ex) continue;
+    await setMember(ex.id, from.id, p.role, p.created_by);
+    await audit(from.id, 'role_activated', 'exchanger', ex.id, { username: u, role: p.role });
+    await announceMember(ex, from.id, p.role, p.created_by);
+    done.push({ ex, role: p.role });
+  }
+  return done;
 }
 
 // ---------- обменники, получатели, банки ----------

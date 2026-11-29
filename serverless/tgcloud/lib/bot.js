@@ -72,13 +72,21 @@ async function staffWelcome(chatId, user, extra = '') {
   await menu.sendHome(chatId, user);
 }
 
+const ROLE_HOW = {
+  lead: 'Вы руководитель: в меню можно менять курс, счета (телефон и банк) и добавлять саппортов.',
+  support: 'Заявки приходят в чат команды: выберите счёт кнопкой, а когда клиент пришлёт чек — проверьте поступление в банке и нажмите «Деньги поступили».',
+};
+
+async function roleWelcome(chatId, user, list) {
+  const head = list.map(({ ex, role }) => `🎉 ${ui.b(`Вы в команде «${ex.name}»`)} · ${sv.ROLE[role]}`).join('\n');
+  const how = list.some((x) => x.role === 'lead') ? ROLE_HOW.lead : ROLE_HOW.support;
+  await staffWelcome(chatId, user, `${head}\n\n${ui.esc(how)}\n\n`);
+}
+
 async function joinByCode(msg, code) {
   try {
     const { ex, role } = await sv.acceptInvite(code, msg.from);
-    const how = role === 'lead'
-      ? 'Вы руководитель: в меню можно менять курс, счета (телефон и банк) и приглашать саппортов.'
-      : 'Заявки приходят в чат команды: выберите счёт кнопкой, а когда клиент пришлёт чек — проверьте поступление в банке и нажмите «Деньги поступили».';
-    await staffWelcome(msg.chat.id, msg.from.id, `🎉 ${ui.b(`Добро пожаловать в команду «${ex.name}»!`)}\nВаша роль: ${sv.ROLE[role]}.\n\n${ui.esc(how)}\n\n`);
+    await staffWelcome(msg.chat.id, msg.from.id, `🎉 ${ui.b(`Добро пожаловать в команду «${ex.name}»!`)}\nВаша роль: ${sv.ROLE[role]}.\n\n${ui.esc(ROLE_HOW[role])}\n\n`);
   } catch (e) {
     if (e instanceof sv.UserError) return ui.html(msg.chat.id, `⚠️ ${ui.esc(e.message)}`);
     throw e;
@@ -114,6 +122,10 @@ export async function onMessage(msg) {
 
   const me = msg.from.id;
   await sv.rememberPerson(msg.from);
+
+  // Роль, выданная заранее по @username, включается при первом сообщении
+  const activated = await sv.activatePendingRoles(msg.from);
+  if (activated.length) return roleWelcome(msg.chat.id, msg.from.id, activated);
 
   // Приглашение в команду: ссылка t.me/<бот>?start=inv_<код> или /join <код>
   const inv = c?.cmd === 'start' ? /^inv_([a-z0-9]+)$/i.exec(c.args)?.[1] : c?.cmd === 'join' ? c.args : null;
@@ -187,7 +199,11 @@ async function appendVerdict(m, line) {
 
 export async function onCallback(cb) {
   await sv.tick();
-  if (cb.from) await sv.rememberPerson(cb.from);
+  if (cb.from) {
+    await sv.rememberPerson(cb.from);
+    const activated = await sv.activatePendingRoles(cb.from);
+    if (activated.length) await roleWelcome(cb.from.id, cb.from.id, activated);
+  }
   const parts = String(cb.data || '').split(':');
   const [kind, x, y] = parts;
   const id = Number(x), flag = y === '1';

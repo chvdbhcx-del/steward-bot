@@ -3,6 +3,7 @@ import { q, insert, update, byId, audit, now } from './store.js';
 import { S, ALL_STATUSES } from './status.js';
 import { formatAmount, formatPhone } from './normalize.js';
 import * as sv from './services.js';
+import { PENDING_ROLE_TTL_HOURS } from './config.js';
 
 export const HELP = `Текстовые команды сотрудника сети
 Всё то же самое есть в меню на кнопках: /menu или кнопка «☰ Меню».
@@ -13,7 +14,7 @@ export const HELP = `Текстовые команды сотрудника се
 /exchanger <№> priority <n> | rate <курс> | on | off
 /bind <№> — отправить в чате обменника, чтобы привязать чат
 /invite <№ обменника> lead|support — ссылка-приглашение
-/member_add <№ обменника> <Telegram ID> lead|support
+/member_add <№ обменника> <Telegram ID или @username> lead|support
 /member_del <№ обменника> <Telegram ID>
 
 Получатели и счета
@@ -96,10 +97,16 @@ export async function adminCommand(cmd, args, msg) {
       return `Готово: №${e.id} ${e.name}, приоритет ${e.priority}, курс ${e.rate}, ${e.active ? 'активен' : 'отключён'}.`;
     }
     case 'member_add': {
-      if (a.length !== 3 || !isInt(a[0]) || !isInt(a[1]) || !['lead', 'support'].includes(a[2])) return 'Формат: /member_add <№ обменника> <Telegram ID> lead|support';
-      if (!(await byId('exchangers', Number(a[0])))) return 'Обменник не найден.';
-      await sv.setMember(Number(a[0]), Number(a[1]), a[2], me);
-      return 'Готово.';
+      if (a.length !== 3 || !isInt(a[0]) || !['lead', 'support'].includes(a[2])) return 'Формат: /member_add <№ обменника> <Telegram ID или @username> lead|support';
+      try {
+        const r = await sv.grantRole(Number(a[0]), a[1], a[2], me);
+        return r.status === 'added'
+          ? 'Готово.'
+          : `@${r.username} ещё не писал боту. Роль включится, как только он напишет боту (ждём ${PENDING_ROLE_TTL_HOURS} ч).`;
+      } catch (e) {
+        if (e instanceof sv.UserError) return e.message;
+        throw e;
+      }
     }
     case 'member_del': {
       if (a.length !== 2 || !isInt(a[0]) || !isInt(a[1])) return 'Формат: /member_del <№ обменника> <Telegram ID>';

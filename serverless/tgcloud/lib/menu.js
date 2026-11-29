@@ -5,7 +5,7 @@
 import { api } from 'sdk';
 import { q, byId, insert, now, audit } from './store.js';
 import { S } from './status.js';
-import { isAdmin, BOT_USERNAME, INVITE_TTL_HOURS } from './config.js';
+import { isAdmin, BOT_USERNAME, INVITE_TTL_HOURS, PENDING_ROLE_TTL_HOURS } from './config.js';
 import { formatAmount, formatPhone, phone10, payeeKind, legalForm } from './normalize.js';
 import * as sv from './services.js';
 import { esc, b, code, kb, btn, urlBtn } from './ui.js';
@@ -157,9 +157,16 @@ async function scrTeam(user, exId) {
     const canRemove = m.tg_id !== user && (admin || (role === 'lead' && m.role === 'support'));
     if (canRemove) rm.push(btn(`✖ ${short(name, 18)}`, `m:rmc:${m.id}`));
   }
+  const manage = admin || role === 'lead';
+  const pending = await sv.pendingOf(ex.id);
+  if (pending.length) lines.push('', '⏳ Ждут первого сообщения боту:');
+  for (const p of pending) {
+    lines.push(`${ROLE_ICON[p.role]} @${esc(p.username)} — ${sv.ROLE[p.role]}`);
+    if (admin || (manage && p.role === 'support')) rm.push(btn(`✖ @${short(p.username, 17)}`, `a:pdel:${p.id}`));
+  }
   const rows = rows2(rm);
-  if (admin || role === 'lead') rows.push([btn('➕ Пригласить саппорта', `a:inv:${ex.id}:s`)]);
-  if (admin) rows.push([btn('➕ Пригласить руководителя', `a:inv:${ex.id}:l`)]);
+  if (manage) rows.push([btn('➕ Саппорт по @username', `i:mbr:${ex.id}`), btn('🔗 Ссылкой', `a:inv:${ex.id}:s`)]);
+  if (admin) rows.push([btn('➕ Руководитель по @username', `i:mbrl:${ex.id}`), btn('🔗 Ссылкой', `a:inv:${ex.id}:l`)]);
   rows.push(back(`m:ex:${ex.id}`));
   return {
     text: [
@@ -167,8 +174,8 @@ async function scrTeam(user, exId) {
       '',
       ...(lines.length ? lines : ['Пока никого.']),
       '',
-      admin || role === 'lead'
-        ? `Чтобы добавить человека, нажмите «Пригласить» и перешлите ему ссылку. Ссылка одноразовая, действует ${INVITE_TTL_HOURS} ч.`
+      manage
+        ? `Добавить человека можно по @username (или Telegram ID) либо одноразовой ссылкой на ${INVITE_TTL_HOURS} ч. Если человек ещё не писал боту, роль включится, когда он напишет.`
         : 'Добавляет и удаляет сотрудников руководитель команды.',
     ].join('\n'),
     markup: kb(rows),
@@ -367,6 +374,8 @@ const PROMPTS = {
   accedit: 'Пришлите новый номер телефона для СБП. Например: +7 912 345-67-89',
   banknew: 'Пришлите название банка. Синонимы можно добавить через «|», например:\nСбербанк | Сбер, СберБанк Онлайн',
   banksyn: 'Пришлите синонимы через запятую, например: Сбер, СберБанк Онлайн',
+  mbr: 'Пришлите @username саппорта (или его Telegram ID).',
+  mbrl: 'Пришлите @username руководителя (или его Telegram ID).',
   cloff: 'Пришлите Telegram ID клиента, которого нужно отключить.',
   clon: 'Пришлите Telegram ID клиента, которого нужно включить.',
 };
@@ -374,8 +383,8 @@ const PROMPTS = {
 async function startInput(cb, kind, data) {
   const user = cb.from.id;
   // Проверка прав до запроса ввода
-  if (['rate'].includes(kind)) need(await sv.canManage(user, data.ex));
-  if (['prio', 'exnew', 'payee', 'banknew', 'banksyn', 'cloff', 'clon'].includes(kind)) need(isAdmin(user));
+  if (['rate', 'mbr'].includes(kind)) need(await sv.canManage(user, data.ex));
+  if (['prio', 'exnew', 'payee', 'banknew', 'banksyn', 'cloff', 'clon', 'mbrl'].includes(kind)) need(isAdmin(user));
   if (kind === 'accadd') { const p = await byId('payees', data.payee); need(p && (await sv.canManage(user, p.exchanger_id))); }
   if (kind === 'accedit') { const a = await sv.accountWithNames(data.acc); need(a && (await sv.canManage(user, a.exchanger_id))); }
   await saveDialog(user, kind, data, cb.message.message_id);
@@ -485,6 +494,14 @@ export async function handleInput(msg) {
         await clearDialog(user);
         return show(chat, null, await scrBanks(user)).then(() => true);
       }
+      case 'mbr':
+      case 'mbrl': {
+        const r = await sv.grantRole(data.ex, text, d.kind === 'mbrl' ? 'lead' : 'support', user);
+        await clearDialog(user);
+        if (r.status === 'added') await ui.html(chat, `✅ ${b(await sv.personName(r.tgId))} добавлен в команду.`);
+        else await ui.html(chat, `⏳ @${esc(r.username)} ещё не писал боту. Роль включится, как только он напишет боту что угодно (ждём ${PENDING_ROLE_TTL_HOURS} ч).\n\nЧтобы было быстрее, попросите его открыть бота и нажать «Старт».`);
+        return show(chat, null, await scrTeam(user, data.ex)).then(() => true);
+      }
       case 'cloff':
       case 'clon': {
         if (!/^\d+$/.test(text)) return retry(chat, d, 'Нужен числовой Telegram ID.');
@@ -555,6 +572,12 @@ async function action(cb, name, x, y) {
       if (ex?.chat_id) await ui.toChat(ex.chat_id, `👋 ${b(await sv.personName(m.tg_id))} больше не в команде.`);
       return scrTeam(user, m.exchanger_id);
     }
+    case 'pdel': {
+      const p = await byId('pending_roles', x);
+      need(p && !p.used_by, 'Уже неактуально.');
+      await sv.cancelPending(p, user);
+      return scrTeam(user, p.exchanger_id);
+    }
     case 'acon': {
       const acc = await byId('accounts', x);
       need(acc, 'Счёт не найден.');
@@ -597,7 +620,7 @@ async function screen(user, name, x) {
   }
 }
 
-const INPUT_KEYS = { rate: 'ex', prio: 'ex', payee: 'ex', accadd: 'payee', accedit: 'acc', banksyn: 'bank' };
+const INPUT_KEYS = { mbr: 'ex', mbrl: 'ex', rate: 'ex', prio: 'ex', payee: 'ex', accadd: 'payee', accedit: 'acc', banksyn: 'bank' };
 
 /** Кнопки меню: m:… (экран), a:… (действие), i:… (ввод), bk:… (банк), x (отмена). */
 export async function onMenuCallback(cb, parts) {

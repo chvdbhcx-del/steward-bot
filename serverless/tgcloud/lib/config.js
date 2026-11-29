@@ -24,6 +24,8 @@ export const RECEIPT_AUTO_HINT = false;
 
 // Сколько часов действует ссылка-приглашение в команду
 export const INVITE_TTL_HOURS = 24;
+// Сколько часов ждёт роль, выданная по @username, пока человек не напишет боту
+export const PENDING_ROLE_TTL_HOURS = 72;
 // Имя бота без @ для ссылок-приглашений. Пусто — бот узнает его сам (getMe).
 export const BOT_USERNAME = '';
 

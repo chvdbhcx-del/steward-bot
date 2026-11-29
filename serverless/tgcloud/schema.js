@@ -151,3 +151,17 @@ export const dialogs = table('dialogs', {
   messageId: integer('message_id'),
   createdAt: integer('created_at').notNull(),
 });
+
+// Роль, выданная по @username человеку, который ещё не писал боту.
+// Включается, когда человек с этим username впервые напишет боту.
+export const pendingRoles = table('pending_roles', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  username: text('username').notNull(), // без @, в нижнем регистре
+  exchangerId: integer('exchanger_id').notNull(),
+  role: text('role').notNull(), // support | lead
+  createdBy: integer('created_by').notNull(),
+  createdAt: integer('created_at').notNull(),
+  expiresAt: integer('expires_at').notNull(),
+  usedBy: integer('used_by'),
+  usedAt: integer('used_at'),
+}, (t) => ({ userIdx: index('idx_pending_roles_username').on(t.username) }));
