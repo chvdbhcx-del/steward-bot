@@ -2,7 +2,7 @@ import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { freshWorld, calls, files, fixture, db, sent } from './helpers.js';
 import * as sv from '../tgcloud/lib/services.js';
-import { onMessage, onCallback } from '../tgcloud/lib/bot.js';
+import { onMessage, onCallback, onMyChatMember } from '../tgcloud/lib/bot.js';
 import { S } from '../tgcloud/lib/status.js';
 import { ADMIN_IDS, OFFER_TIMEOUT_SEC } from '../tgcloud/lib/config.js';
 
@@ -30,7 +30,7 @@ test('первая по приоритету команда берёт заяв�
   assert.equal(o.status, S.issued);
   assert.equal(o.rate, '95.50');
   assert.equal(o.issued_phone10, '9123456789');
-  assert.ok(sent((c) => c.method === 'sendMessage' && c.chat_id === 500 && c.text.includes('Реквизиты')).length);
+  assert.ok(sent((c) => c.method === 'sendMessage' && c.chat_id === 500 && c.text.includes('СБП: <code>+79123456789</code>')).length);
   assert.equal(await sv.takeOrder(id, w.a1, 11, -1001), 'taken');
 });
 
@@ -56,6 +56,13 @@ test('никто не взял — «Нет реквизитов»', async () =>
   assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('ни один обменник')).length);
 });
 
+test('получатель без ИНН (старая запись) не выдаётся', async () => {
+  await db.run('UPDATE payees SET inn = NULL WHERE id = :p', { ':p': w.p1 });
+  await newOrder();
+  assert.equal(sent((c) => c.chat_id === -1001).length, 0);
+  assert.equal(sent((c) => c.chat_id === -1002).length, 1);
+});
+
 test('обменник без активных счетов пропускается', async () => {
   await db.run("UPDATE accounts SET status = 'disabled' WHERE id = :a", { ':a': w.a1 });
   await newOrder();
@@ -69,46 +76,64 @@ async function issued(amount = 100000) {
   return order(id);
 }
 
-test('чек совпал → обменник подтверждает', async () => {
+const pdf = (id) => ({ fileId: id, kind: 'document', isPdf: true });
+
+test('чек уходит команде, команда подтверждает поступление', async () => {
   const o = await issued();
-  await sv.handleReceipt(o, 'f1', fixture('ok_sber_1000.pdf'));
-  assert.equal((await order(o.id)).status, S.receiptMatched);
-  assert.ok(sent((c) => c.method === 'sendDocument' && c.chat_id === -1001).length);
+  await sv.handleReceipt(o, pdf('f1'), fixture('ok_sber_1000.pdf'));
+  assert.equal((await order(o.id)).status, S.receiptReceived);
+  const card = sent((c) => c.method === 'sendDocument' && c.chat_id === -1001)[0];
+  assert.match(card.caption, /Должно поступить: <b>1 000,00 ₽<\/b>/);
+  assert.match(card.caption, /ИП Иванов Иван Иванович/);
+  assert.doesNotMatch(card.caption, /Подсказка/); // автоматический разбор выключен
+  assert.equal(card.parse_mode, 'HTML');
+  assert.deepEqual(card.reply_markup.inline_keyboard[0].map((x) => x.callback_data), [`cf:${o.id}:1`, `cf:${o.id}:0`]);
+  assert.equal(await sv.teamConfirm(await order(o.id), 21, true), 'Вы не в команде этого обменника.');
   assert.equal(await sv.teamConfirm(await order(o.id), 11, true), null);
   assert.equal((await order(o.id)).status, S.accepted);
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Оплата подтверждена')).length);
 });
 
-test('сумма не совпала → сотрудник принимает', async () => {
+test('чек, где сумма не совпадает, всё равно проверяет команда', async () => {
   const o = await issued();
-  await sv.handleReceipt(o, 'f', fixture('wrong_amount.pdf'));
+  await sv.handleReceipt(o, pdf('f'), fixture('wrong_amount.pdf'));
+  assert.equal((await order(o.id)).status, S.receiptReceived);
+  assert.equal(sent((c) => c.chat_id === 1 && c.method === 'sendDocument').length, 0);
+});
+
+test('«Не поступили» → сотрудник сети решает', async () => {
+  const o = await issued();
+  await sv.handleReceipt(o, pdf('f'), fixture('image_only.pdf'));
+  await sv.teamConfirm(await order(o.id), 11, false);
   assert.equal((await order(o.id)).status, S.adminReview);
-  assert.match(sent((c) => c.method === 'sendDocument' && c.chat_id === 1)[0].caption, /сумма/);
-  await sv.adminDecide(await order(o.id), 1, true);
-  assert.equal((await order(o.id)).status, S.accepted);
-});
-
-test('PDF без текста → сотрудник отклоняет', async () => {
-  const o = await issued();
-  await sv.handleReceipt(o, 'f', fixture('image_only.pdf'));
+  assert.match(sent((c) => c.method === 'sendDocument' && c.chat_id === 1)[0].caption, /не видит поступления/);
   await sv.adminDecide(await order(o.id), 1, false);
   assert.equal((await order(o.id)).status, S.rejected);
 });
 
-test('другой получатель приостанавливает счёт', async () => {
+test('скриншот чека пересылается фото', async () => {
   const o = await issued();
-  await sv.handleReceipt(o, 'f', fixture('wrong_payee.pdf'));
-  const acc = await db.get('SELECT * FROM accounts WHERE id = :a', { ':a': w.a1 });
-  assert.equal(acc.status, 'suspended');
-  await assert.rejects(() => sv.setAccountEnabled(acc, true, 10), sv.UserError);
+  files.set('PH', new Uint8Array([1, 2, 3]));
+  await onMessage(msg(500, undefined, undefined, { photo: [{ file_id: 'PHs', file_unique_id: 'u1' }, { file_id: 'PH', file_unique_id: 'u2', file_size: 3 }] }));
+  assert.equal((await order(o.id)).status, S.receiptReceived);
+  assert.ok(sent((c) => c.method === 'sendPhoto' && c.chat_id === -1001 && c.photo === 'PH').length);
 });
 
-test('повторный чек', async () => {
+test('подсказка разбора PDF включается настройкой', async () => {
+  const cfg = await import('../tgcloud/lib/config.js');
+  assert.equal(cfg.RECEIPT_AUTO_HINT, false);
+});
+
+test('повторный чек помечается для команды', async () => {
   const o1 = await issued();
-  await sv.handleReceipt(o1, 'f', fixture('ok_sber_1000.pdf'));
+  await sv.handleReceipt(o1, pdf('f'), fixture('ok_sber_1000.pdf'));
   await sv.teamConfirm(await order(o1.id), 11, true);
   const o2 = await issued();
-  await sv.handleReceipt(o2, 'f2', fixture('ok_sber_1000.pdf'));
-  assert.equal((await order(o2.id)).status, S.adminReview);
+  await sv.handleReceipt(o2, pdf('f2'), fixture('ok_sber_1000.pdf'));
+  assert.equal((await order(o2.id)).status, S.receiptReceived);
+  const card = sent((c) => c.method === 'sendDocument' && c.chat_id === -1001).at(-1);
+  assert.match(card.caption, new RegExp(`уже присылали по заявке №${o1.id}`));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('уже был')).length);
 });
 
 test('просрочка без чека', async () => {
@@ -122,18 +147,18 @@ test('правка реквизитов не меняет уже выданну�
   const o = await issued();
   const acc = await db.get('SELECT * FROM accounts WHERE id = :a', { ':a': w.a1 });
   await sv.editAccount(acc, '9000000000', { id: w.tbank }, 10);
-  await sv.handleReceipt(await order(o.id), 'f', fixture('ok_sber_1000.pdf'));
-  assert.equal((await order(o.id)).status, S.receiptMatched);
+  await sv.handleReceipt(await order(o.id), pdf('f'), fixture('ok_sber_1000.pdf'));
+  assert.match(sent((c) => c.method === 'sendDocument' && c.chat_id === -1001)[0].caption, /912 345-67-89/);
 });
 
-test('руководитель правит счета, саппорт — нет', async () => {
+test('любой сотрудник команды правит счета своей команды, чужой — нет', async () => {
   const payee = await db.get('SELECT * FROM payees WHERE id = :p', { ':p': w.p1 });
-  const id = await sv.addAccount(payee, '9998887766', { id: w.tbank, name: 'Т-Банк' }, 10);
+  const id = await sv.addAccount(payee, '9998887766', { id: w.tbank, name: 'Т-Банк' }, 11);
   const acc = await db.get('SELECT * FROM accounts WHERE id = :a', { ':a': id });
   await sv.editAccount(acc, '9998887700', { id: w.tbank }, 10);
-  await sv.setAccountEnabled(acc, false, 10);
+  await sv.setAccountEnabled(acc, false, 11);
   assert.equal((await db.get('SELECT status FROM accounts WHERE id = :a', { ':a': id })).status, 'disabled');
-  await assert.rejects(() => sv.addAccount(payee, '9998887766', { id: w.tbank }, 11), sv.UserError);
+  await assert.rejects(() => sv.addAccount(payee, '9998887766', { id: w.tbank }, 21), sv.UserError);
   await assert.rejects(() => sv.editAccount(acc, '9998887766', { id: w.tbank }, 21), sv.UserError);
 });
 
@@ -142,25 +167,30 @@ test('сквозной сценарий через обработчики', asyn
   const admin = (t, chat) => onMessage(msg(1, t, chat));
   await admin('/bank_add Сбербанк | Сбер, СберБанк Онлайн');
   await admin('/exchanger_add Alpha | 1 | 95,5');
+  await admin('/payee_add 1 | Иванов Иван Иванович | 770000000082');
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('только юрлицо или ИП')).length);
   await admin('/payee_add 1 | ИП Иванов Иван Иванович | 770000000001');
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('ИНН неверный')).length);
+  await admin('/payee_add 1 | ИП Иванов Иван Иванович | 770000000082');
   await admin('/member_add 1 10 lead');
   await admin('/member_add 1 11 support');
   await admin('/bind 1', { id: -1001, type: 'supergroup' });
   await onMessage(msg(10, '/account_add 1 +7 912 345-67-89, Сбер'));
   await onMessage(msg(77, '/account_add 1 +7 900 000-00-00, Сбер'));
   assert.ok(sent((c) => c.chat_id === 10 && c.text?.includes('Счёт №1 добавлен')).length);
-  assert.ok(sent((c) => c.chat_id === 77 && c.text?.includes('только руководитель')).length);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM accounts')).n, 1); // посторонний счёт не добавил
 
-  await onMessage(msg(500, '1 000,00'));
-  const offer = sent((c) => c.chat_id === -1001 && c.text?.startsWith('Новая заявка'))[0];
+  await onMessage(msg(500, '1 000,00\nСбер'));
+  const offer = sent((c) => c.chat_id === -1001 && c.text?.includes('Новая заявка'))[0];
   const data = offer.reply_markup.inline_keyboard[0][0].callback_data;
   await onCallback(cb(11, data, -1001));
   assert.equal((await order(1)).status, S.issued);
 
   files.set('FILE1', fixture('ok_sber_1000.pdf'));
   await onMessage(msg(500, undefined, undefined, { document: { file_id: 'FILE1', mime_type: 'application/pdf', file_size: 3000 } }));
-  assert.equal((await order(1)).status, S.receiptMatched);
-  await onCallback(cb(11, 'cf:1:1', -1001));
+  assert.equal((await order(1)).status, S.receiptReceived);
+  await onCallback({ ...cb(11, 'cf:1:1', -1001), from: { id: 11, first_name: 'Саппорт' } });
+  assert.match(sent((c) => c.method === 'editMessageCaption').at(-1).caption, /Деньги поступили<\/b> — Саппорт/);
   assert.equal((await order(1)).status, S.accepted);
 
   await onMessage(msg(1, '/orders'));
@@ -173,7 +203,7 @@ test('новый пользователь автоматически стано�
   assert.equal(c.name, 'Пётр');
   assert.equal(c.kind, 'own');
   assert.ok(sent((x) => x.chat_id === 777 && x.text.includes('сумму')).length);
-  await onMessage(msg(777, '2000'));
+  await onMessage(msg(777, '2000\nСбер'));
   assert.ok(await db.get("SELECT id FROM orders WHERE client_id = :c", { ':c': c.id }));
 });
 
@@ -186,9 +216,492 @@ test('админ, участник команды и отключённый кл
   assert.equal(await db.get('SELECT id FROM orders'), null);
 });
 
+// ---------- приглашения и меню ----------
+
+const cbm = (from, data, extra = {}) => ({ id: 'q', from: { id: from, first_name: `U${from}` }, data, message: { message_id: 77, chat: { id: from } }, ...extra });
+const lastEdit = () => calls.filter((c) => c.method === 'editMessageText').at(-1);
+const buttons = (m) => m.reply_markup.inline_keyboard.flat();
+const press = async (from, text) => {
+  const e = lastEdit() || calls.filter((c) => c.method === 'sendMessage' && c.chat_id === from && c.reply_markup?.inline_keyboard).at(-1);
+  const bt = buttons(e).find((x) => x.text.includes(text));
+  assert.ok(bt, `нет кнопки «${text}» среди: ${buttons(e).map((x) => x.text).join(' | ')}`);
+  await onCallback(cbm(from, bt.callback_data));
+};
+
+test('сотрудник команды приглашает коллегу ссылкой', async () => {
+  await onCallback(cbm(11, `a:inv:${w.ex1}`));
+  const inv = await db.get('SELECT * FROM invites');
+  assert.equal(inv.role, 'member');
+  assert.match(lastEdit().text, new RegExp(`/join ${inv.code}`));
+  // клиент 500 принимает приглашение: перестаёт быть клиентом
+  await onMessage({ message_id: 1, from: { id: 500, is_bot: false, first_name: 'Аня' }, chat: { id: 500, type: 'private' }, text: `/start inv_${inv.code}` });
+  assert.equal((await db.get('SELECT role FROM team_members WHERE tg_id = 500')).role, 'member');
+  assert.equal((await db.get('SELECT active FROM clients WHERE tg_id = 500')).active, 0);
+  assert.ok(sent((c) => c.chat_id === -1001 && c.text?.includes('Аня')).length);
+  // повторно ссылка не работает
+  await onMessage({ message_id: 1, from: { id: 600, is_bot: false, first_name: 'Ник' }, chat: { id: 600, type: 'private' }, text: `/join ${inv.code}` });
+  assert.ok(sent((c) => c.chat_id === 600 && c.text?.includes('уже использовано')).length);
+  assert.equal(await db.get('SELECT * FROM team_members WHERE tg_id = 600'), null);
+});
+
+test('просроченное приглашение', async () => {
+  const code = await sv.createInvite(w.ex1, 'support', 1);
+  await db.run('UPDATE invites SET expires_at = 0');
+  await assert.rejects(() => sv.acceptInvite(code, { id: 700, first_name: 'X' }), /Срок/);
+});
+
+test('чужой обменник и удаление себя запрещены', async () => {
+  await assert.rejects(() => sv.createInvite(w.ex1, 'member', 21), sv.UserError);
+  await assert.rejects(() => sv.grantRole(w.ex1, '@someone', 'member', 21), sv.UserError);
+  const me = await db.get('SELECT * FROM team_members WHERE tg_id = 11');
+  await assert.rejects(() => sv.removeMember(me, 11), /Себя/);
+  await assert.rejects(() => sv.removeMember(me, 21), sv.UserError);
+});
+
+test('сотрудник команды удаляет коллегу через меню', async () => {
+  const m = await db.get('SELECT * FROM team_members WHERE tg_id = 11');
+  await onCallback(cbm(10, `m:team:${w.ex1}`));
+  assert.match(lastEdit().text, /Команда «Alpha»/);
+  await press(10, '✖');
+  await press(10, 'Да, удалить');
+  assert.equal(await db.get('SELECT * FROM team_members WHERE id = :id', { ':id': m.id }), null);
+});
+
+test('меню сотрудника сети: обменник, курс, получатель, счёт', async () => {
+  await onMessage(msg(1, '/start'));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('Панель сотрудника сети')).length);
+  await onCallback(cbm(1, 'm:exs'));
+  await press(1, 'Добавить обменник');
+  await onMessage(msg(1, 'Gamma'));
+  await onMessage(msg(1, '97,1'));
+  const ex = await db.get("SELECT * FROM exchangers WHERE name = 'Gamma'");
+  assert.equal(ex.rate, '97.1');
+  assert.equal(ex.priority, 3);
+  // получатель: физлицо не принимается
+  await onCallback(cbm(1, `i:payee:${ex.id}`));
+  await onMessage(msg(1, 'Петров Пётр'));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('только юрлицо или ИП')).length);
+  await onMessage(msg(1, 'ООО «Гамма»'));
+  await onMessage(msg(1, '770000000082'));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('У юрлица ИНН из 10 цифр')).length);
+  await onMessage(msg(1, '7700000009'));
+  const p = await db.get('SELECT * FROM payees WHERE exchanger_id = :e', { ':e': ex.id });
+  assert.equal(p.inn, '7700000009');
+  // счёт: телефон текстом, банк кнопкой
+  await onCallback(cbm(1, `i:accadd:${p.id}`));
+  await onMessage(msg(1, '+7 999 111-22-33'));
+  const picker = calls.filter((c) => c.method === 'sendMessage' && c.chat_id === 1).at(-1);
+  const sber = buttons(picker).find((x) => x.text === 'Сбербанк');
+  await onCallback(cbm(1, sber.callback_data));
+  const acc = await db.get('SELECT * FROM accounts WHERE payee_id = :p', { ':p': p.id });
+  assert.equal(acc.phone10, '9991112233');
+  assert.equal(acc.status, 'active');
+  // приостановка счёта — только сеть
+  await onCallback(cbm(1, `a:susp:${acc.id}`));
+  assert.equal((await db.get('SELECT status FROM accounts WHERE id = :a', { ':a': acc.id })).status, 'suspended');
+});
+
+test('сотрудник команды меняет курс, чужой — нет', async () => {
+  await onCallback(cbm(11, `i:rate:${w.ex1}`));
+  await onMessage(msg(11, 'сто'));
+  assert.ok(sent((c) => c.chat_id === 11 && c.text?.includes('Не похоже на курс')).length);
+  await onMessage(msg(11, '99,9'));
+  assert.equal((await db.get('SELECT rate FROM exchangers WHERE id = :e', { ':e': w.ex1 })).rate, '99.9');
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('99.9')).length); // сеть уведомлена
+  await onCallback(cbm(21, `i:rate:${w.ex1}`));
+  assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.'));
+  assert.equal(await db.get('SELECT * FROM dialogs WHERE tg_id = 21'), null);
+});
+
+test('сотрудник другой команды не видит чужие счета', async () => {
+  await onCallback(cbm(11, `m:accs:${w.ex1}`));
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data.startsWith('m:ac:')));
+  await onCallback(cbm(21, `m:accs:${w.ex1}`));
+  assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.'));
+  await onCallback(cbm(21, `m:ac:${w.a1}`));
+  assert.ok(calls.filter((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.').length >= 2);
+});
+
+test('экраны заявок, банков и клиентов открываются', async () => {
+  await issued();
+  for (const f of ['today', 'review', 'team', 'open']) {
+    await onCallback(cbm(1, `m:ord:${f}`));
+    assert.match(lastEdit().text, /Заявки/);
+  }
+  await onCallback(cbm(1, 'm:ord:open'));
+  assert.match(lastEdit().text, /№\d+ · 1 000,00 ₽ · Реквизиты выданы · Alpha/);
+  await onCallback(cbm(1, 'm:banks'));
+  assert.match(lastEdit().text, /Сбербанк/);
+  await onCallback(cbm(1, 'm:cl'));
+  assert.match(lastEdit().text, /Всего: 1/);
+});
+
+// ---------- роль по @username ----------
+
+const myProf = () => calls.filter((c) => c.chat_id === 500 && c.text?.startsWith('🪪 <b>')).at(-1);
+const pmu = (id, text, username) => ({ message_id: 1, from: { id, is_bot: false, first_name: 'Дима', username }, chat: { id, type: 'private' }, text });
+
+test('роль по @username: человек ещё не писал боту — включится при первом сообщении', async () => {
+  await onCallback(cbm(11, `i:mbr:${w.ex1}`));
+  await onMessage(msg(11, '@Dima_Support'));
+  const p = await db.get('SELECT * FROM pending_roles');
+  assert.equal(p.username, 'dima_support');
+  assert.equal(p.role, 'member');
+  assert.ok(sent((c) => c.chat_id === 11 && c.text?.includes('ещё не писал боту')).length);
+  await onCallback(cbm(11, `m:team:${w.ex1}`));
+  assert.match(lastEdit().text, /Ждут первого сообщения боту[\s\S]*@dima_support/);
+  // человек с другим username не получает роль
+  await onMessage(pmu(801, 'привет', 'someone_else'));
+  assert.equal(await db.get('SELECT * FROM team_members WHERE tg_id = 801'), null);
+  // нужный человек пишет боту
+  await onMessage(pmu(800, '/start', 'dima_SUPPORT'));
+  assert.equal((await db.get('SELECT role FROM team_members WHERE tg_id = 800')).role, 'member');
+  assert.equal(await db.get('SELECT * FROM clients WHERE tg_id = 800'), null);
+  assert.ok(sent((c) => c.chat_id === 800 && c.text?.includes('Вы в команде «Alpha»')).length);
+  assert.ok(sent((c) => c.chat_id === -1001 && c.text?.includes('теперь в команде')).length);
+  assert.ok((await db.get('SELECT used_by FROM pending_roles')).used_by === 800);
+});
+
+test('роль по @username: человек уже писал боту — роль сразу', async () => {
+  await onMessage(pmu(900, 'привет', 'known_user'));
+  assert.ok(await db.get('SELECT id FROM clients WHERE tg_id = 900'));
+  await onMessage(msg(1, `/member_add ${w.ex1} @known_user`));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text === 'Готово.').length);
+  assert.equal((await db.get('SELECT role FROM team_members WHERE tg_id = 900')).role, 'member');
+  assert.equal((await db.get('SELECT active FROM clients WHERE tg_id = 900')).active, 0);
+  assert.equal(await db.get('SELECT * FROM pending_roles'), null);
+});
+
+test('роль по @username: права, формат, отмена, срок', async () => {
+  await assert.rejects(() => sv.grantRole(w.ex1, '@new_one', 'member', 21), sv.UserError);
+  await assert.rejects(() => sv.grantRole(w.ex1, 'не username', 'support', 10), /@username/);
+  await sv.grantRole(w.ex1, 't.me/later_guy', 'support', 10);
+  const p = await db.get('SELECT * FROM pending_roles');
+  assert.equal(p.username, 'later_guy');
+  await onCallback(cbm(10, `a:pdel:${p.id}`));
+  assert.equal(await db.get('SELECT * FROM pending_roles'), null);
+  await sv.grantRole(w.ex1, '@late_guy', 'support', 1);
+  await db.run('UPDATE pending_roles SET expires_at = 0');
+  await onMessage(pmu(950, '/start', 'late_guy'));
+  assert.equal(await db.get('SELECT * FROM team_members WHERE tg_id = 950'), null);
+});
+
+// ---------- профиль ----------
+
+test('профиль клиента: кнопка, статистика, активная заявка', async () => {
+  const o = await issued();
+  await sv.handleReceipt(o, pdf('f'), fixture('ok_sber_1000.pdf'));
+  await sv.teamConfirm(await order(o.id), 11, true);
+  await issued(250000);
+  await onMessage(msg(500, '🪪 Профиль'));
+  const p = myProf();
+  assert.match(p.text, /Обменяно: <b>1 000 ₽<\/b>/);
+  assert.ok(p.text.split('\n').length <= 6); // коротко
+  assert.ok(!buttons(p).some((x) => x.callback_data.startsWith('a:')));
+  await onCallback(cbm(500, 'm:my'));
+  assert.match(lastEdit().text, /№2 · 2 500 ₽ · реквизиты выданы/);
+  assert.match(lastEdit().text, /№1 · 1 000 ₽ · ждёт выплаты/);
+  // приветствие клиента приносит кнопку профиля
+  await onMessage(msg(500, '/start'));
+  assert.ok(calls.some((c) => c.chat_id === 500 && c.reply_markup?.keyboard?.[0]?.[0]?.text === '🪪 Профиль'));
+});
+
+test('клиент не видит чужой профиль', async () => {
+  await onCallback(cbm(500, 'm:pf:11'));
+  assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.'));
+});
+
+test('профиль сотрудника команды: роль и работа', async () => {
+  const o = await issued();
+  await sv.handleReceipt(o, pdf('f'), fixture('ok_sber_1000.pdf'));
+  await sv.teamConfirm(await order(o.id), 11, true);
+  await onMessage(msg(11, '/profile'));
+  const p = calls.filter((c) => c.chat_id === 11 && c.text?.includes('Мой профиль')).at(-1);
+  assert.match(p.text, /сотрудник команды · Alpha/);
+  assert.match(p.text, /Взял заявок: 1/);
+  assert.match(p.text, /Проверил чеков: 1/);
+  // коллега открывает профиль и может убрать из команды
+  await onCallback(cbm(10, 'm:pf:11'));
+  assert.ok(buttons(lastEdit()).some((x) => x.text.includes('Убрать из «Alpha»')));
+  // сотрудник другого обменника — нет
+  await onCallback(cbm(10, 'm:pf:21'));
+  assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.'));
+});
+
+test('сотрудник сети ищет пользователя и отключает клиента из профиля', async () => {
+  await onMessage({ message_id: 1, from: { id: 500, is_bot: false, first_name: 'Мария', username: 'maria_k' }, chat: { id: 500, type: 'private' }, text: 'привет' });
+  await onCallback(cbm(1, 'i:find'));
+  await onMessage(msg(1, '@nobody_here'));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('Не нашёл')).length);
+  await onMessage(msg(1, '@Maria_K'));
+  const p = calls.filter((c) => c.chat_id === 1 && c.text?.includes('Профиль')).at(-1);
+  assert.match(p.text, /@maria_k/);
+  assert.match(p.text, /🟢 клиент/);
+  await onCallback(cbm(1, 'a:clt:500'));
+  assert.equal((await client()).active, 0);
+  assert.match(lastEdit().text, /доступ отключён/);
+});
+
+// ---------- выплаты USDT ----------
+
+async function accepted(amount = 100000) {
+  const o = await issued(amount);
+  await sv.handleReceipt(o, pdf(`f${o.id}`), new Uint8Array([o.id, 1, 2]));
+  await sv.teamConfirm(await order(o.id), 11, true);
+  return order(o.id);
+}
+
+test('принятая заявка → карточка выплаты у сети → клиент получает уведомление', async () => {
+  const o = await accepted(1550000); // 15 500 ₽ по курсу 95.50
+  const card = calls.filter((c) => c.chat_id === 1 && c.text?.includes('К выплате')).at(-1);
+  assert.match(card.text, /К выплате: <b>162\.30 USDT<\/b>/);
+  assert.equal(card.reply_markup.inline_keyboard[0][0].callback_data, `po:${o.id}`);
+  // не сотрудник сети подтвердить не может
+  await onCallback({ ...cbm(10, `po:${o.id}`, 10), message: { message_id: 5, chat: { id: 10 }, text: 'x' } });
+  assert.equal(await sv.payoutOf(o.id), null);
+  await onCallback({ ...cbm(1, `po:${o.id}`), message: { message_id: 5, chat: { id: 1 }, text: card.text } });
+  const p = await sv.payoutOf(o.id);
+  assert.equal(p.usdt, '162.30');
+  assert.equal(p.confirmed_by, 1);
+  const note = calls.filter((c) => c.chat_id === 500 && c.text?.includes('Отправлено')).at(-1);
+  assert.match(note.text, /<b>Отправлено 162\.30 USDT<\/b>/);
+  assert.match(note.text, new RegExp(`Заявка №${o.id}`));
+  assert.match(lastEdit().text, /Выплачено 162\.30 USDT/);
+  // повторно нельзя
+  await assert.rejects(() => sv.confirmPayout(o, 1), /уже подтверждена/);
+});
+
+test('выплата с другой суммой и хешем через ввод; профиль показывает USDT', async () => {
+  const o1 = await accepted(100000);
+  const o2 = await accepted(200000);
+  await onCallback(cbm(1, `m:pf:500`));
+  assert.match(lastEdit().text, /Получено USDT: <b>0\.00<\/b>/);
+  assert.match(lastEdit().text, /Ждёт выплаты: 2 заявки/);
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === `m:po:${o1.id}`));
+  await onCallback(cbm(1, `i:po:${o1.id}`));
+  await onMessage(msg(1, 'abc'));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('Сумма USDT указана неверно')).length);
+  await onMessage(msg(1, '10,5 0xdeadbeef'));
+  const p = await sv.payoutOf(o1.id);
+  assert.equal(p.usdt, '10.5');
+  assert.equal(p.tx, '0xdeadbeef');
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('<code>0xdeadbeef</code>')).length);
+  await onMessage(msg(500, '🪪 Профиль'));
+  const prof = myProf();
+  assert.match(prof.text, /Обменяно: <b>3 000 ₽<\/b> · получено <b>10\.50 USDT<\/b>/);
+  assert.match(prof.text, /Ждёт выплаты: 20\.94 USDT/);
+  await onCallback(cbm(500, 'm:my'));
+  assert.match(lastEdit().text, new RegExp(`№${o1.id} · 1 000 ₽ · 💸 10\\.5 USDT`));
+  assert.match(lastEdit().text, new RegExp(`№${o2.id} · 2 000 ₽ · ждёт выплаты`));
+});
+
+test('выплата по непринятой заявке запрещена; фильтр «К выплате»', async () => {
+  const o = await issued();
+  await assert.rejects(() => sv.confirmPayout(o, 1), /рано/);
+  const a = await accepted();
+  await onCallback(cbm(1, 'm:ord:payout'));
+  assert.match(lastEdit().text, new RegExp(`№${a.id} `));
+  assert.doesNotMatch(lastEdit().text, new RegExp(`№${o.id} `));
+  await onCallback(cbm(1, 'm:home'));
+  assert.match(lastEdit().text, /Ждут выплаты USDT: <b>1<\/b>/);
+});
+
+// ---------- бот только в чатах команд ----------
+
+const added = (chatId, from, status = 'member') => ({ chat: { id: chatId, type: 'supergroup', title: 'Левый чат' }, from: { id: from, first_name: 'X' }, new_chat_member: { status } });
+
+test('посторонний добавил бота в чат — бот выходит и сообщает сети', async () => {
+  await onMyChatMember(added(-2000, 777));
+  assert.ok(calls.some((c) => c.method === 'leaveChat' && c.chat_id === -2000));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('посторонний чат')).length);
+});
+
+test('сотрудник сети добавил бота — бот ждёт привязку; привязанный чат не трогает', async () => {
+  await onMyChatMember(added(-2001, 1));
+  assert.ok(!calls.some((c) => c.method === 'leaveChat'));
+  assert.ok(sent((c) => c.chat_id === -2001 && c.text?.includes('/bind')).length);
+  await onMessage(msg(1, '/start bind_' + w.ex2, { id: -2001, type: 'supergroup' }));
+  assert.equal((await db.get('SELECT chat_id FROM exchangers WHERE id = :e', { ':e': w.ex2 })).chat_id, -2001);
+  await onMyChatMember(added(-1001, 777, 'administrator'));
+  assert.ok(!calls.some((c) => c.method === 'leaveChat'));
+});
+
+test('сообщение в непривязанном чате — бот выходит', async () => {
+  await onMessage(msg(11, 'привет', { id: -2002, type: 'group', title: 'Старый чат' }));
+  assert.ok(calls.some((c) => c.method === 'leaveChat' && c.chat_id === -2002));
+  await onMessage(msg(11, 'привет', { id: -1001, type: 'supergroup' }));
+  assert.ok(!calls.some((c) => c.method === 'leaveChat' && c.chat_id === -1001));
+});
+
+// ---------- кошелёк USDT ----------
+
+const TRON = 'TQrZ8tKfjL2kK1j3SS1uWpV6a1hX3Z9xYq';
+const EVM = '0x52908400098527886E0F7030069857D2E4169EE7';
+
+test('клиент указывает кошелёк TRC20 в профиле, админ видит его в выплате', async () => {
+  await onMessage(msg(500, '🪪 Профиль'));
+  let p = myProf();
+  assert.match(p.text, /Кошелёк не указан/);
+  assert.ok(buttons(p).some((x) => x.callback_data === 'i:wal'));
+  await onCallback(cbm(500, 'i:wal'));
+  await onMessage(msg(500, 'мой кошелёк'));
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Не похоже на адрес')).length);
+  await onMessage(msg(500, TRON));
+  assert.equal((await sv.walletOf(w.client)).network, 'TRC20');
+  assert.equal(await db.get('SELECT id FROM orders'), null); // адрес не стал заявкой
+  await onMessage(msg(500, '🪪 Профиль'));
+  p = myProf();
+  assert.match(p.text, /👛 TRC20 <code>TQrZ…Z9xYq<\/code>/);
+  await onCallback(cbm(500, 'm:mw'));
+  assert.match(lastEdit().text, new RegExp(`TRC20\\n<code>${TRON}</code>`));
+  // выплата: адрес в карточке, в уведомлении и в записи
+  const o = await accepted();
+  const card = calls.filter((c) => c.chat_id === 1 && c.text?.includes('К выплате')).at(-1);
+  assert.match(card.text, new RegExp(`Кошелёк: <b>TRC20</b> <code>${TRON}</code>`));
+  await sv.confirmPayout(o, 1);
+  assert.equal((await sv.payoutOf(o.id)).wallet, `TRC20 ${TRON}`);
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('на TRC20 <code>TQrZ…Z9xYq</code>')).length);
+  // админ видит кошелёк в профиле клиента
+  await onCallback(cbm(1, 'm:pf:500'));
+  assert.match(lastEdit().text, new RegExp(TRON));
+  assert.ok(!buttons(lastEdit()).some((x) => x.callback_data === 'i:wal'));
+});
+
+test('адрес 0x: клиент выбирает сеть; без кошелька — напоминание и предупреждение админу', async () => {
+  const o = await accepted();
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('укажите кошелёк')).length);
+  assert.match(calls.filter((c) => c.chat_id === 1 && c.text?.includes('К выплате')).at(-1).text, /не указал кошелёк/);
+  await onCallback(cbm(500, 'i:wal'));
+  await onMessage(msg(500, EVM));
+  const pick = calls.filter((c) => c.chat_id === 500 && c.text?.includes('двух сетей')).at(-1);
+  assert.deepEqual(buttons(pick).map((x) => x.callback_data), ['wn:ERC20', 'wn:BEP20', 'x']);
+  await onCallback(cbm(500, 'wn:BEP20'));
+  const wl = await sv.walletOf(w.client);
+  assert.equal(wl.network, 'BEP20');
+  assert.equal(wl.address, EVM);
+  // смена кошелька при невыплаченной заявке — сеть уведомлена
+  await onCallback(cbm(500, 'i:wal'));
+  await onMessage(msg(500, TRON));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('сменил кошелёк')).length);
+  assert.ok(o);
+});
+
+test('отмена ввода', async () => {
+  await onCallback(cbm(10, `i:rate:${w.ex1}`));
+  await onCallback(cbm(10, 'x'));
+  await onMessage(msg(10, '50'));
+  assert.equal((await db.get('SELECT rate FROM exchangers WHERE id = :e', { ':e': w.ex1 })).rate, '95.50');
+});
+
+test('сообщения экранируют HTML', async () => {
+  await db.run("UPDATE clients SET name = '<b>x</b>' WHERE tg_id = 500");
+  const o = await issued();
+  await sv.handleReceipt(o, pdf('f'), fixture('ok_sber_1000.pdf'));
+  assert.match(sent((c) => c.method === 'sendDocument')[0].caption, /&lt;b&gt;x&lt;\/b&gt;/);
+});
+
 async function freshWorldEmpty() {
   const { resetDb } = await import('./fake-sdk/db.js');
   const schema = await import('../tgcloud/schema.js');
   resetDb(schema);
   calls.length = 0;
 }
+
+test('заявка «сумма + банк»: уходит обменнику, у которого есть счёт в этом банке', async () => {
+  assert.deepEqual((await import('../tgcloud/lib/normalize.js')).parseRequest('15 000 ₽ Сбер'), { amount: 1500000, bank: 'Сбер' });
+  await onMessage(msg(500, '15000\nТинькофф'));
+  // У Alpha только Сбербанк, поэтому заявка сразу у Beta со счётом в Т-Банке
+  assert.equal(sent((c) => c.chat_id === -1001 && c.text?.includes('Новая заявка')).length, 0);
+  const offer = sent((c) => c.chat_id === -1002 && c.text?.includes('Новая заявка')).at(-1);
+  assert.match(offer.text, /Клиент платит из: <b>Т-Банк<\/b>/);
+  assert.equal(await sv.takeOrder(1, w.a2, 21, -1002), 'ok');
+});
+
+test('заявка без банка: бот предлагает банки кнопками', async () => {
+  await onMessage(msg(500, '15000'));
+  assert.equal(await db.get('SELECT id FROM orders'), null);
+  const ask = sent((c) => c.chat_id === 500 && c.text?.includes('Из какого банка')).at(-1);
+  const names = buttons(ask).map((x) => x.text);
+  assert.deepEqual(names.sort(), ['Сбербанк', 'Т-Банк'].sort());
+  await onMessage(msg(500, '15000\nПочта Банк'));
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Не знаю банк «Почта Банк»')).length);
+  const sber = buttons(ask).find((x) => x.text === 'Сбербанк');
+  await onCallback(cbm(500, sber.callback_data));
+  const o = await order(1);
+  assert.equal(o.amount, 1500000);
+  assert.equal((await sv.orderBank(1)).name, 'Сбербанк');
+  assert.ok(sent((c) => c.chat_id === -1001 && c.text?.includes('Клиент платит из: <b>Сбербанк</b>')).length);
+});
+
+test('нет счёта в банке клиента — клиенту предлагают другой банк', async () => {
+  await db.run("UPDATE accounts SET status = 'disabled' WHERE id = :a", { ':a': w.a2 });
+  await onMessage(msg(500, '15000\nТ-Банк'));
+  assert.equal((await order(1)).status, S.noRequisites);
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('в банке <b>Т-Банк</b>') && c.text.includes('другой банк')).length);
+});
+
+test('сотрудник команды сам заводит получателя ООО/ИП, сеть получает уведомление', async () => {
+  await onCallback(cbm(11, `m:accs:${w.ex1}`));
+  await press(11, 'Получатель (ООО / ИП)');
+  await onMessage(msg(11, 'Петров Пётр'));
+  assert.ok(sent((c) => c.chat_id === 11 && c.text?.includes('только юрлицо или ИП')).length);
+  await onMessage(msg(11, 'ООО «Альфа Обмен»'));
+  await onMessage(msg(11, '7700000009'));
+  const p = await db.get("SELECT * FROM payees WHERE inn = '7700000009' AND exchanger_id = :e", { ':e': w.ex1 });
+  assert.equal(p.active, 1);
+  const note = sent((c) => c.chat_id === 1 && c.text?.includes('завела получателя')).at(-1);
+  assert.ok(note && buttons(note).some((x) => x.callback_data === `a:pyon:${p.id}`));
+  // повторный ИНН не заводится
+  await assert.rejects(sv.addPayee(w.ex1, 'ООО Другое', '7700000009', 11), /уже есть/);
+  // чужая команда не может
+  await assert.rejects(sv.addPayee(w.ex1, 'ООО Чужое', '7700000009', 21), /сотрудник команды/);
+  // команда отключает, включает только сеть
+  await sv.setPayeeActive(p, false, 11);
+  await assert.rejects(sv.setPayeeActive(p, true, 11), /сотрудник сети/);
+  await sv.setPayeeActive(p, true, 1);
+  assert.equal((await db.get('SELECT active FROM payees WHERE id = :p', { ':p': p.id })).active, 1);
+});
+
+test('клиент называет кошелёк, название видно в профиле и в выплате', async () => {
+  const TRON = 'TQrZ8tKfjL2kK1j3SS1uWpV6a1hX3Z9xYq';
+  await onCallback(cbm(500, 'i:wal'));
+  await onMessage(msg(500, TRON));
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Как назвать кошелёк')).length);
+  await onMessage(msg(500, 'Binance'));
+  assert.equal((await sv.walletOf(w.client)).label, 'Binance');
+  await onMessage(msg(500, '🪪 Профиль'));
+  assert.match(myProf().text, /👛 Binance · TRC20/);
+  await onCallback(cbm(500, 'm:mw'));
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === 'i:walname'));
+  // новый адрес сбрасывает название, а заявка вместо названия остаётся заявкой
+  await onCallback(cbm(500, 'i:wal'));
+  await onMessage(msg(500, 'TXYZ8tKfjL2kK1j3SS1uWpV6a1hX3Z9xYq'));
+  assert.equal((await sv.walletOf(w.client)).label, null);
+  await onMessage(msg(500, '15000\nСбер'));
+  assert.equal((await sv.walletOf(w.client)).label, null);
+  assert.ok(await order(1));
+  await sv.setWalletLabel(await client(), 'Основной');
+  assert.equal((await sv.walletOf(w.client)).label, 'Основной');
+  await assert.rejects(sv.setWalletLabel(await client(), 'x'.repeat(40)), /32/);
+});
+
+test('чек PDF без mime_type (по имени файла) принимается так же, как скриншот', async () => {
+  await onMessage(msg(500, '1000\nСбер'));
+  await sv.takeOrder(1, w.a1, 11, -1001);
+  await onMessage(msg(500, undefined, undefined, { document: { file_id: 'D2', file_name: 'чек.docx', mime_type: 'application/msword', file_size: 3000 } }));
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('PDF, скриншот или фото')).length);
+  files.set('D1', fixture('ok_sber_1000.pdf'));
+  await onMessage(msg(500, undefined, undefined, { document: { file_id: 'D1', file_unique_id: 'd1', file_name: 'чек.pdf', mime_type: 'application/octet-stream', file_size: 3000 } }));
+  assert.equal((await order(1)).status, S.receiptReceived);
+  assert.ok(sent((c) => c.method === 'sendDocument' && c.chat_id === -1001).length);
+});
+
+test('профиль клиента у сети: имя — ссылка в Telegram, кнопка «Написать» по @username', async () => {
+  await db.run("INSERT INTO people (tg_id, name, username, seen_at) VALUES (500, 'Мария', NULL, 0)");
+  await onCallback(cbm(1, 'm:pf:500'));
+  assert.match(lastEdit().text, /<a href="tg:\/\/user\?id=500"><b>Мария<\/b><\/a>/);
+  assert.ok(!buttons(lastEdit()).some((x) => x.url));
+  await db.run("UPDATE people SET username = 'maria_k' WHERE tg_id = 500");
+  await onCallback(cbm(1, 'm:pf:500'));
+  assert.ok(buttons(lastEdit()).some((x) => x.url === 'https://t.me/maria_k' && x.text.includes('Написать')));
+});

@@ -13,6 +13,7 @@ let mid = 1000;
 
 export const api = new Proxy({}, {
   get(_, method) {
+    if (method === 'getMe') return async () => ({ id: 42, is_bot: true, username: 'steward_demo_bot' });
     if (method === 'getFileContent') return async (id) => files.get(typeof id === 'string' ? id : id.file_id);
     return async (params) => {
       calls.push({ method, ...params });

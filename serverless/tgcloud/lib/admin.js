@@ -3,19 +3,22 @@ import { q, insert, update, byId, audit, now } from './store.js';
 import { S, ALL_STATUSES } from './status.js';
 import { formatAmount, formatPhone } from './normalize.js';
 import * as sv from './services.js';
+import { PENDING_ROLE_TTL_HOURS } from './config.js';
 
-export const HELP = `Команды сотрудника сети
+export const HELP = `Текстовые команды сотрудника сети
+Всё то же самое есть в меню на кнопках: /menu или кнопка «☰ Меню».
 
 Обменники
 /exchanger_add Название | приоритет | курс
 /exchangers — список
 /exchanger <№> priority <n> | rate <курс> | on | off
 /bind <№> — отправить в чате обменника, чтобы привязать чат
-/member_add <№ обменника> <Telegram ID> lead|support
+/invite <№ обменника> — ссылка-приглашение в команду
+/member_add <№ обменника> <Telegram ID или @username>
 /member_del <№ обменника> <Telegram ID>
 
 Получатели и счета
-/payee_add <№ обменника> | Имя как в чеке | ИНН
+/payee_add <№ обменника> | Имя как в чеке | ИНН — только ООО/АО/ИП
 /payee_off <№ получателя>
 /account_add <№ получателя> +7 912 345-67-89, Сбербанк
 /account_resume <№ счёта> — снять приостановку
@@ -48,8 +51,14 @@ export async function adminCommand(cmd, args, msg) {
   const a = (args || '').split(/\s+/).filter(Boolean);
   switch (cmd) {
     case 'help':
-    case 'start':
       return HELP;
+
+    case 'invite': {
+      if (a.length < 1 || !isInt(a[0])) return 'Формат: /invite <№ обменника>';
+      if (!(await byId('exchangers', Number(a[0])))) return 'Обменник не найден.';
+      const c = await sv.createInvite(Number(a[0]), sv.MEMBER, me);
+      return `Приглашение создано. Человек должен отправить боту:\n/join ${c}\nИли откройте меню → Обменники → Команда, там есть готовая ссылка.`;
+    }
 
     case 'exchanger_add': {
       const p = pipe(args, 3);
@@ -88,12 +97,16 @@ export async function adminCommand(cmd, args, msg) {
       return `Готово: №${e.id} ${e.name}, приоритет ${e.priority}, курс ${e.rate}, ${e.active ? 'активен' : 'отключён'}.`;
     }
     case 'member_add': {
-      if (a.length !== 3 || !isInt(a[0]) || !isInt(a[1]) || !['lead', 'support'].includes(a[2])) return 'Формат: /member_add <№ обменника> <Telegram ID> lead|support';
-      if (!(await byId('exchangers', Number(a[0])))) return 'Обменник не найден.';
-      await q.run('DELETE FROM team_members WHERE exchanger_id = :e AND tg_id = :t', { ':e': Number(a[0]), ':t': Number(a[1]) });
-      await insert('team_members', { exchanger_id: Number(a[0]), tg_id: Number(a[1]), role: a[2] });
-      await audit(me, 'member_set', 'exchanger', Number(a[0]), { tg_id: Number(a[1]), role: a[2] });
-      return 'Готово.';
+      if (a.length < 2 || !isInt(a[0])) return 'Формат: /member_add <№ обменника> <Telegram ID или @username>';
+      try {
+        const r = await sv.grantRole(Number(a[0]), a[1], sv.MEMBER, me);
+        return r.status === 'added'
+          ? 'Готово.'
+          : `@${r.username} ещё не писал боту. Роль включится, как только он напишет боту (ждём ${PENDING_ROLE_TTL_HOURS} ч).`;
+      } catch (e) {
+        if (e instanceof sv.UserError) return e.message;
+        throw e;
+      }
     }
     case 'member_del': {
       if (a.length !== 2 || !isInt(a[0]) || !isInt(a[1])) return 'Формат: /member_del <№ обменника> <Telegram ID>';
@@ -103,10 +116,14 @@ export async function adminCommand(cmd, args, msg) {
     }
     case 'payee_add': {
       const p = pipe(args, 3);
-      if (!p || !isInt(p[0]) || !(await byId('exchangers', Number(p[0])))) return 'Формат: /payee_add <№ обменника> | Имя как в чеке | ИНН';
-      const id = await insert('payees', { exchanger_id: Number(p[0]), receipt_name: p[1], inn: p[2] || null, active: 1 });
-      await audit(me, 'payee_added', 'payee', id, { name: p[1], inn: p[2] });
-      return `Получатель №${id} «${p[1]}» добавлен.`;
+      if (!p || !isInt(p[0]) || !p[2] || !(await byId('exchangers', Number(p[0])))) return 'Формат: /payee_add <№ обменника> | Имя как в чеке | ИНН';
+      try {
+        const id = await sv.addPayee(Number(p[0]), p[1], p[2], me);
+        return `Получатель №${id} «${p[1]}» добавлен.`;
+      } catch (e) {
+        if (e instanceof sv.UserError) return e.message;
+        throw e;
+      }
     }
     case 'payee_off': {
       const p = isInt(a[0]) ? await byId('payees', Number(a[0])) : null;
@@ -118,8 +135,7 @@ export async function adminCommand(cmd, args, msg) {
     case 'account_resume': {
       const acc = isInt(a[0]) ? await byId('accounts', Number(a[0])) : null;
       if (!acc) return 'Формат: /account_resume <№ счёта>';
-      await update('accounts', acc.id, { status: 'active', updated_at: now() });
-      await audit(me, 'account_resumed', 'account', acc.id);
+      await sv.setAccountSuspended(acc, false, me);
       return `Счёт №${acc.id} снова активен.`;
     }
     case 'client_add': {

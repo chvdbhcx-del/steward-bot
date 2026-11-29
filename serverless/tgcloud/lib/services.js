@@ -2,10 +2,10 @@
 
 import { q, insert, update, byId, audit, now } from './store.js';
 import { S } from './status.js';
-import { normName } from './normalize.js';
+import { normName, formatPhone, payeeKind } from './normalize.js';
 import { checkPdf, sha256hex } from './receipt.js';
 import * as ui from './ui.js';
-import { OFFER_TIMEOUT_SEC, RECEIPT_TIMEOUT_MIN, AMOUNT_TOLERANCE_KOP } from './config.js';
+import { OFFER_TIMEOUT_SEC, RECEIPT_TIMEOUT_MIN, AMOUNT_TOLERANCE_KOP, RECEIPT_AUTO_HINT, INVITE_TTL_HOURS, PENDING_ROLE_TTL_HOURS, isAdmin } from './config.js';
 
 export class UserError extends Error {}
 
@@ -35,21 +35,22 @@ export async function memberRole(exchangerId, tgId) {
 
 export const leadExchangers = (tgId) =>
   q.all(
-    "SELECT e.* FROM exchangers e JOIN team_members m ON m.exchanger_id = e.id WHERE m.tg_id = :t AND m.role = 'lead'",
+    'SELECT e.* FROM exchangers e JOIN team_members m ON m.exchanger_id = e.id WHERE m.tg_id = :t',
     { ':t': tgId },
   );
 
 // ---------- счета: механизм руководителя команды ----------
 
 async function checkLead(payee, tgId) {
-  if ((await memberRole(payee.exchanger_id, tgId)) !== 'lead') {
-    throw new UserError('Править счета может только руководитель этой команды.');
+  if (isAdmin(tgId)) return;
+  if (!(await memberRole(payee.exchanger_id, tgId))) {
+    throw new UserError('Править счета может только сотрудник этой команды.');
   }
 }
 
 export async function addAccount(payee, p10, bank, actor, { byAdmin = false } = {}) {
   if (!byAdmin) await checkLead(payee, actor);
-  if (!payee.active) throw new UserError('Получатель отключён сотрудником сети.');
+  if (!payee.active) throw new UserError('Получатель отключён. Включить его может сотрудник сети.');
   const id = await insert('accounts', { payee_id: payee.id, phone10: p10, bank_id: bank.id, status: 'active', updated_at: now() });
   await audit(actor, 'account_added', 'account', id, { payee_id: payee.id, phone: p10, bank: bank.name });
   return id;
@@ -60,6 +61,23 @@ export async function editAccount(acc, p10, bank, actor) {
   if (acc.status === 'suspended') throw new UserError('Счёт приостановлен. Возобновить его может только сотрудник сети.');
   await update('accounts', acc.id, { phone10: p10, bank_id: bank.id, updated_at: now() });
   await audit(actor, 'account_edited', 'account', acc.id, { old: { phone: acc.phone10, bank_id: acc.bank_id }, new: { phone: p10, bank_id: bank.id } });
+}
+
+/** Приостановить счёт или снять приостановку — только сотрудник сети. */
+export async function setAccountSuspended(acc, suspended, actor) {
+  if (!isAdmin(actor)) throw new UserError('Только для сотрудника сети.');
+  await update('accounts', acc.id, { status: suspended ? 'suspended' : 'active', updated_at: now() });
+  await audit(actor, suspended ? 'account_suspended' : 'account_resumed', 'account', acc.id);
+}
+
+/** Включает получателя сотрудник сети. Выключить может и команда обменника. */
+export async function setPayeeActive(payee, active, actor) {
+  if (active ? !isAdmin(actor) : !(await canManage(actor, payee.exchanger_id))) {
+    throw new UserError(active ? 'Включить получателя может сотрудник сети.' : 'Только для сотрудника этой команды.');
+  }
+  await update('payees', payee.id, { active: active ? 1 : 0 });
+  await audit(actor, active ? 'payee_on' : 'payee_off', 'payee', payee.id);
+  if (!active && !isAdmin(actor)) await ui.toAdmins(`⛔ Команда отключила получателя ${ui.b(payee.receipt_name)} (${ui.esc(await personName(actor))}).`);
 }
 
 export async function setAccountEnabled(acc, enabled, actor) {
@@ -78,35 +96,56 @@ async function setStatus(order, status, extra = {}) {
   Object.assign(order, { status, status_times: JSON.stringify(times), ...extra });
 }
 
-export async function createOrder(client, amount) {
+export async function createOrder(client, amount, bankId = null) {
   const t = now();
   const id = await insert('orders', { client_id: client.id, amount, status: S.awaiting, status_times: JSON.stringify({ [S.awaiting]: t }), created_at: t });
-  await audit(client.tg_id, 'order_created', 'order', id, { amount });
+  if (bankId) await insert('order_banks', { order_id: id, bank_id: bankId });
+  await audit(client.tg_id, 'order_created', 'order', id, { amount, bank_id: bankId });
   const order = await byId('orders', id);
   await routeNext(order);
   return order;
 }
 
-const activeAccounts = (exchangerId, amount) =>
-  q.all(
-    `SELECT a.*, b.name AS bank_name, p.receipt_name AS payee_name
+// Выдаются только счета получателей, которые проходят проверку ЮЛ/ИП
+// (на случай записей, заведённых до появления этой проверки).
+const activeAccounts = async (exchangerId, amount, bankId = null) =>
+  (await q.all(
+    `SELECT a.*, b.name AS bank_name, p.receipt_name AS payee_name, p.inn AS payee_inn
        FROM accounts a JOIN payees p ON p.id = a.payee_id JOIN banks b ON b.id = a.bank_id
       WHERE p.exchanger_id = :e AND p.active = 1 AND a.status = 'active'
         AND (a.max_amount IS NULL OR a.max_amount >= :amt)
+        AND (:bk IS NULL OR a.bank_id = :bk)
       ORDER BY a.id`,
-    { ':e': exchangerId, ':amt': amount },
+    { ':e': exchangerId, ':amt': amount, ':bk': bankId },
+  )).filter((a) => !payeeKind(a.payee_name, a.payee_inn).error);
+
+/** Банк клиента по заявке или null (старые заявки без банка). */
+export async function orderBank(orderId) {
+  const r = await q.get('SELECT bank_id FROM order_banks WHERE order_id = :o', { ':o': orderId });
+  return r ? byId('banks', r.bank_id) : null;
+}
+
+/** Банки, в которые сейчас можно платить: есть выдаваемый счёт у работающего обменника. */
+export const availableBanks = () =>
+  q.all(
+    `SELECT DISTINCT b.* FROM banks b
+       JOIN accounts a ON a.bank_id = b.id AND a.status = 'active'
+       JOIN payees p ON p.id = a.payee_id AND p.active = 1
+       JOIN exchangers e ON e.id = p.exchanger_id AND e.active = 1 AND e.chat_id IS NOT NULL
+      ORDER BY b.name`,
   );
 
 /** Отправить заявку следующему по приоритету обменнику, где её ещё не было. */
 export async function routeNext(order) {
   const tried = new Set((await q.all('SELECT exchanger_id FROM offers WHERE order_id = :o', { ':o': order.id })).map((r) => r.exchanger_id));
   const exs = await q.all('SELECT * FROM exchangers WHERE active = 1 AND chat_id IS NOT NULL ORDER BY priority, id');
+  const bank = await orderBank(order.id);
   for (const ex of exs) {
     if (tried.has(ex.id)) continue;
-    const accs = await activeAccounts(ex.id, order.amount);
+    const accs = await activeAccounts(ex.id, order.amount, bank?.id ?? null);
     if (!accs.length) continue;
     const offerId = await insert('offers', { order_id: order.id, exchanger_id: ex.id, chat_id: ex.chat_id, sent_at: now(), open: 1 });
-    const messageId = await ui.offer(order, ex, accs);
+    const messageId = await ui.offer(order, ex, accs, bank);
     if (messageId) await update('offers', offerId, { message_id: messageId });
     await audit(null, 'order_offered', 'order', order.id, { exchanger_id: ex.id });
     return offerId;
@@ -114,14 +153,15 @@ export async function routeNext(order) {
   await setStatus(order, S.noRequisites);
   await audit(null, 'order_no_requisites', 'order', order.id);
   const client = await byId('clients', order.client_id);
-  await ui.toClient(client.tg_id, `Заявка №${order.id}: сейчас нет свободных реквизитов. Попробуйте позже.`);
-  await ui.toAdmins(`Заявка №${order.id}: ни один обменник не выдал реквизиты.`);
+  const inBank = bank ? ` в банке ${ui.b(bank.name)}` : '';
+  await ui.toClient(client.tg_id, `😔 ${ui.b(`Заявка №${order.id}`)}: сейчас нет свободных реквизитов${inBank}. Попробуйте чуть позже${bank ? ' или укажите другой банк' : ''}.`);
+  await ui.toAdmins(`⚠️ ${ui.b(`Заявка №${order.id}`)} на ${ui.esc(ui.rub(order.amount))}${inBank}: ни один обменник не выдал реквизиты.`);
   return null;
 }
 
 export const TAKE = { ok: 'ok', notMember: 'not_member', moved: 'moved', taken: 'taken', badAccount: 'bad_account' };
 
-export async function takeOrder(orderId, accountId, tgId, chatId) {
+export async function takeOrder(orderId, accountId, tgId, chatId, who = null) {
   const offer = await q.get('SELECT * FROM offers WHERE order_id = :o AND chat_id = :c ORDER BY id DESC', { ':o': orderId, ':c': chatId });
   if (!offer) return TAKE.moved;
   if (!(await memberRole(offer.exchanger_id, tgId))) return TAKE.notMember;
@@ -130,11 +170,13 @@ export async function takeOrder(orderId, accountId, tgId, chatId) {
     return o.status === S.awaiting ? TAKE.moved : TAKE.taken;
   }
   const acc = await q.get(
-    `SELECT a.*, b.name AS bank_name, p.receipt_name AS payee_name, p.exchanger_id
+    `SELECT a.*, b.name AS bank_name, p.receipt_name AS payee_name, p.inn AS payee_inn, p.exchanger_id
        FROM accounts a JOIN payees p ON p.id = a.payee_id JOIN banks b ON b.id = a.bank_id WHERE a.id = :a`,
     { ':a': accountId },
   );
   if (!acc || acc.exchanger_id !== offer.exchanger_id || acc.status !== 'active') return TAKE.badAccount;
+  const want = await orderBank(orderId);
+  if (want && acc.bank_id !== want.id) return TAKE.badAccount;
   const ex = await byId('exchangers', offer.exchanger_id);
   const order0 = await byId('orders', orderId);
   const t = now();
@@ -153,9 +195,9 @@ export async function takeOrder(orderId, accountId, tgId, chatId) {
 
   for (const o of await q.all('SELECT * FROM offers WHERE order_id = :o AND open = 1', { ':o': orderId })) {
     await update('offers', o.id, { open: 0 });
-    if (o.id !== offer.id) await ui.closeOffer(o, `Заявка №${orderId}: взята.`);
+    if (o.id !== offer.id) await ui.closeOffer(o, ui.passedText(order, 'Заявку взял другой обменник.'));
   }
-  await ui.closeOffer(offer, ui.takenText(order, acc));
+  await ui.closeOffer(offer, ui.takenText(order, acc, who));
   await audit(tgId, 'order_taken', 'order', orderId, { exchanger_id: ex.id, account_id: acc.id, rate: ex.rate });
   const client = await byId('clients', order.client_id);
   await ui.requisites(client.tg_id, order, acc);
@@ -174,7 +216,7 @@ export async function tick(t = now()) {
     if (r.rowsAffected !== 1) continue;
     const order = await byId('orders', offer.order_id);
     if (order.status !== S.awaiting) continue;
-    await ui.closeOffer(offer, `Заявка №${order.id}: никто не взял вовремя, передана дальше.`);
+    await ui.closeOffer(offer, ui.passedText(order, 'Никто не взял вовремя, заявка передана дальше.'));
     await audit(null, 'offer_timeout', 'order', order.id, { exchanger_id: offer.exchanger_id });
     await routeNext(order);
   }
@@ -183,73 +225,120 @@ export async function tick(t = now()) {
     await setStatus(order, S.expired);
     await audit(null, 'order_expired', 'order', order.id);
     const client = await byId('clients', order.client_id);
-    await ui.toClient(client.tg_id, `Заявка №${order.id} просрочена: чек не получен вовремя.`);
+    await ui.toClient(client.tg_id, `⌛ ${ui.b(`Заявка №${order.id}`)} просрочена: чек не пришёл за ${RECEIPT_TIMEOUT_MIN} мин. Если вы уже оплатили, напишите сюда — сотрудник разберётся.`);
+    const ex = await byId('exchangers', order.exchanger_id);
+    if (ex?.chat_id) await ui.toChat(ex.chat_id, `⌛ ${ui.b(`Заявка №${order.id}`)} на ${ui.esc(ui.rub(order.amount))} просрочена: клиент не прислал чек.`);
   }
 }
 
-// ---------- чеки ----------
+// ---------- чеки: ручная проверка командой обменника ----------
 
 export const latestOpenOrder = (client) =>
   q.get('SELECT * FROM orders WHERE client_id = :c AND status = :s ORDER BY id DESC', { ':c': client.id, ':s': S.issued });
 
-export async function handleReceipt(order, fileId, bytes) {
-  const digest = await sha256hex(bytes);
-  const bank = await byId('banks', order.issued_bank_id);
-  const payee = await byId('payees', order.issued_payee_id);
-  const result = checkPdf(bytes, {
-    amount: order.amount,
-    phone10: order.issued_phone10,
-    bankNames: bankNames(bank),
-    payeeName: payee.receipt_name,
+/** Всё, что нужно показать по заявке: банк, получатель, клиент, обменник. */
+export async function orderDetails(order) {
+  const bank = order.issued_bank_id ? await byId('banks', order.issued_bank_id) : null;
+  const payee = order.issued_payee_id ? await byId('payees', order.issued_payee_id) : null;
+  const client = await byId('clients', order.client_id);
+  const ex = order.exchanger_id ? await byId('exchangers', order.exchanger_id) : null;
+  return {
+    order,
+    bank,
+    bankName: bank?.name ?? '—',
+    payeeName: payee?.receipt_name ?? '—',
+    payeeInn: payee?.inn ?? null,
+    client,
+    clientName: client ? `${client.name} (ID ${client.tg_id})` : '—',
+    exchanger: ex,
+    exchangerName: ex?.name ?? '—',
+  };
+}
+
+/** Подсказка автоматического разбора PDF (по умолчанию выключена). */
+function autoHint(bytes, d) {
+  const r = checkPdf(bytes, {
+    amount: d.order.amount,
+    phone10: d.order.issued_phone10,
+    bankNames: d.bank ? bankNames(d.bank) : [],
+    payeeName: d.payeeName,
     toleranceKop: AMOUNT_TOLERANCE_KOP,
   });
-  const { text, ...checks } = result;
+  const { text, ...checks } = r;
+  const note = !checks.readable
+    ? '🤖 Подсказка: в PDF нет текста, разбор невозможен.'
+    : checks.ok
+      ? '🤖 Подсказка: сумма, телефон, банк и получатель в PDF найдены.'
+      : `🤖 Подсказка: ${checks.problems.join('; ')}.`;
+  return { text, checks, note };
+}
+
+/**
+ * Клиент прислал чек (PDF, картинку-документ или фото). Бот только пересылает
+ * его команде обменника с данными заявки. Поступление денег проверяет команда
+ * в своём банке и жмёт кнопку.
+ * file: { fileId, kind: 'document' | 'photo', uniqueId?, isPdf? }
+ */
+export async function handleReceipt(order, file, bytes) {
+  const digest = bytes ? await sha256hex(bytes) : `uid:${file.uniqueId || file.fileId}`;
+  const d = await orderDetails(order);
+  const notes = [];
+  const checks = { kind: file.kind, manual: true };
+
   let dup = await q.get('SELECT order_id FROM receipts WHERE sha256 = :h', { ':h': digest });
-  if (!dup && checks.sbpOperationId) dup = await q.get('SELECT order_id FROM receipts WHERE sbp_operation_id = :s', { ':s': checks.sbpOperationId });
-  if (dup) { checks.ok = false; checks.problems.push(`чек уже присылали по заявке №${dup.order_id}`); }
-
-  const rid = await insert('receipts', { order_id: order.id, file_id: fileId, sha256: digest, sbp_operation_id: checks.sbpOperationId, text, checks: JSON.stringify(checks), created_at: now() });
-  await setStatus(order, S.receiptReceived);
-  await audit(null, 'receipt_checked', 'order', order.id, { receipt_id: rid, checks });
-  const client = await byId('clients', order.client_id);
-  const ex = await byId('exchangers', order.exchanger_id);
-
-  if (checks.ok) {
-    await setStatus(order, S.receiptMatched);
-    await ui.teamConfirm(ex.chat_id, order, fileId);
-    await ui.toClient(client.tg_id, `Чек по заявке №${order.id} сверен. Ждём подтверждения поступления.`);
-  } else {
-    await setStatus(order, S.adminReview);
-    if (checks.readable && !checks.payee) {
-      const acc = await byId('accounts', order.account_id);
-      if (acc?.status === 'active') {
-        await update('accounts', acc.id, { status: 'suspended', updated_at: now() });
-        await audit(null, 'account_suspended', 'account', acc.id, { order_id: order.id });
-        await ui.toChat(ex.chat_id, `Счёт №${acc.id} приостановлен: в чеке другой получатель.`);
-        await ui.toAdmins(`Счёт №${acc.id} обменника «${ex.name}» приостановлен: в чеке по заявке №${order.id} другой получатель.`);
-      }
-    }
-    await ui.adminReview(order, fileId, checks.problems.join('; '));
-    await ui.toClient(client.tg_id, `Чек по заявке №${order.id} передан сотруднику на проверку.`);
+  let text = '';
+  let sbp = null;
+  if (RECEIPT_AUTO_HINT && bytes && file.isPdf) {
+    const h = autoHint(bytes, d);
+    text = h.text;
+    sbp = h.checks.sbpOperationId || null;
+    checks.hint = h.checks;
+    notes.push(h.note);
+    if (!dup && sbp) dup = await q.get('SELECT order_id FROM receipts WHERE sbp_operation_id = :s', { ':s': sbp });
   }
+  if (dup) {
+    checks.duplicateOf = dup.order_id;
+    notes.unshift(`⚠️ Этот чек уже присылали по заявке №${dup.order_id}.`);
+  }
+
+  const rid = await insert('receipts', { order_id: order.id, file_id: file.fileId, sha256: digest, sbp_operation_id: sbp, text, checks: JSON.stringify(checks), created_at: now() });
+  await setStatus(order, S.receiptReceived);
+  await audit(null, 'receipt_received', 'order', order.id, { receipt_id: rid, checks });
+
+  await ui.teamReceipt(d.exchanger.chat_id, d, file, notes);
+  if (dup) await ui.toAdmins(`⚠️ По заявке №${order.id} прислали чек, который уже был по заявке №${dup.order_id}. Решение за командой «${ui.esc(d.exchangerName)}».`);
+  await ui.toClient(d.client.tg_id, '📨 Чек получен. Ждём, когда обменник подтвердит оплату.');
   return checks;
 }
 
-const lastReceipt = (orderId) => q.get('SELECT * FROM receipts WHERE order_id = :o ORDER BY id DESC', { ':o': orderId });
+export const lastReceipt = (orderId) => q.get('SELECT * FROM receipts WHERE order_id = :o ORDER BY id DESC', { ':o': orderId });
 
+export function receiptFile(r) {
+  if (!r) return null;
+  const c = JSON.parse(r.checks || '{}');
+  return { fileId: r.file_id, kind: c.kind === 'photo' ? 'photo' : 'document' };
+}
+
+const WAITING_TEAM = [S.receiptReceived, S.receiptMatched];
+
+/** Команда нажала «Деньги поступили» (received=true) или «Не поступили». */
 export async function teamConfirm(order, tgId, received) {
-  if (order.status !== S.receiptMatched) return 'Заявка уже не ждёт подтверждения.';
+  if (!WAITING_TEAM.includes(order.status)) return 'Заявка уже не ждёт подтверждения.';
   if (!(await memberRole(order.exchanger_id, tgId))) return 'Вы не в команде этого обменника.';
   const client = await byId('clients', order.client_id);
+  const r = await lastReceipt(order.id);
+  if (r) await update('receipts', r.id, { decision: received ? 'team_received' : 'team_not_received', decided_by: tgId });
   if (received) {
     await setStatus(order, S.accepted);
     await audit(tgId, 'payment_confirmed', 'order', order.id);
-    await ui.toClient(client.tg_id, `Заявка №${order.id} принята: обменник подтвердил поступление.`);
+    await ui.toClient(client.tg_id, await acceptedText(order, client));
+    await payoutDue(order);
   } else {
     await setStatus(order, S.adminReview);
     await audit(tgId, 'payment_not_received', 'order', order.id);
-    const r = await lastReceipt(order.id);
-    await ui.adminReview(order, r?.file_id, 'обменник сообщил, что деньги не поступили');
+    const d = await orderDetails(order);
+    await ui.adminReview(d, receiptFile(r), 'команда обменника не видит поступления');
+    await ui.toClient(client.tg_id, '🔎 Обменник пока не видит оплату. Сотрудник сети проверит и напишет вам.');
   }
   return null;
 }
@@ -259,15 +348,410 @@ export async function adminDecide(order, adminId, accept) {
   const client = await byId('clients', order.client_id);
   const r = await lastReceipt(order.id);
   if (r) await update('receipts', r.id, { decision: accept ? 'accept' : 'reject', decided_by: adminId });
+  const ex = await byId('exchangers', order.exchanger_id);
   if (accept) {
     await setStatus(order, S.accepted);
-    const ex = await byId('exchangers', order.exchanger_id);
-    await ui.toChat(ex.chat_id, `Сотрудник принял чек по заявке №${order.id}.`);
-    await ui.toClient(client.tg_id, `Заявка №${order.id} принята.`);
+    if (ex?.chat_id) await ui.toChat(ex.chat_id, `✅ Сотрудник сети принял чек по ${ui.b(`заявке №${order.id}`)}.`);
+    await ui.toClient(client.tg_id, await acceptedText(order, client));
+    await payoutDue(order);
   } else {
     await setStatus(order, S.rejected);
-    await ui.toClient(client.tg_id, `Заявка №${order.id} отклонена сотрудником.`);
+    if (ex?.chat_id) await ui.toChat(ex.chat_id, `⛔ Сотрудник сети отклонил ${ui.b(`заявку №${order.id}`)}.`);
+    await ui.toClient(client.tg_id, `⛔ ${ui.b(`Заявка №${order.id} отклонена`)} сотрудником сети.`);
   }
   await audit(adminId, accept ? 'admin_accept' : 'admin_reject', 'order', order.id);
   return null;
 }
+
+// ---------- люди и команды ----------
+
+export const displayName = (from) =>
+  [from.first_name, from.last_name].filter(Boolean).join(' ') || (from.username ? '@' + from.username : String(from.id));
+
+/** Запомнить имя пользователя Telegram для списков. */
+export async function rememberPerson(from) {
+  if (!from?.id || from.is_bot) return;
+  await q.run(
+    `INSERT INTO people (tg_id, name, username, seen_at) VALUES (:t, :n, :u, :s)
+     ON CONFLICT(tg_id) DO UPDATE SET name = excluded.name, username = excluded.username, seen_at = excluded.seen_at`,
+    { ':t': from.id, ':n': displayName(from), ':u': from.username || null, ':s': now() },
+  );
+}
+
+export async function personName(tgId) {
+  const p = await q.get('SELECT * FROM people WHERE tg_id = :t', { ':t': tgId });
+  if (!p) return `ID ${tgId}`;
+  return p.username ? `${p.name} (@${p.username})` : p.name;
+}
+
+/**
+ * В команде одна роль — «сотрудник команды»: принимает заявки, проверяет чеки,
+ * меняет курс и счета, приглашает и удаляет коллег. Старые значения
+ * lead/support в базе означают то же самое.
+ */
+export const MEMBER = 'member';
+export const ROLE = { member: 'сотрудник команды', lead: 'сотрудник команды', support: 'сотрудник команды' };
+
+export const teamOf = (exchangerId) =>
+  q.all("SELECT * FROM team_members WHERE exchanger_id = :e ORDER BY id", { ':e': exchangerId });
+
+export const memberExchangers = (tgId) =>
+  q.all('SELECT e.*, m.role AS my_role FROM exchangers e JOIN team_members m ON m.exchanger_id = e.id WHERE m.tg_id = :t ORDER BY e.priority, e.id', { ':t': tgId });
+
+/** Сотрудник сети — всё; руководитель команды — свой обменник. */
+export async function canManage(tgId, exchangerId) {
+  return isAdmin(tgId) || !!(await memberRole(exchangerId, tgId));
+}
+
+export async function setMember(exchangerId, tgId, role, actor) {
+  await q.run('DELETE FROM team_members WHERE exchanger_id = :e AND tg_id = :t', { ':e': exchangerId, ':t': tgId });
+  await insert('team_members', { exchanger_id: exchangerId, tg_id: tgId, role });
+  // Участник команды не может быть клиентом
+  await q.run('UPDATE clients SET active = 0 WHERE tg_id = :t', { ':t': tgId });
+  await audit(actor, 'member_set', 'exchanger', exchangerId, { tg_id: tgId, role });
+}
+
+export async function removeMember(member, actor) {
+  if (!isAdmin(actor)) {
+    if (!(await memberRole(member.exchanger_id, actor))) throw new UserError('Удалять сотрудников может только сотрудник этой команды.');
+    if (member.tg_id === actor) throw new UserError('Себя удалить нельзя. Попросите коллегу или сотрудника сети.');
+  }
+  await q.run('DELETE FROM team_members WHERE id = :id', { ':id': member.id });
+  await audit(actor, 'member_removed', 'exchanger', member.exchanger_id, { tg_id: member.tg_id, role: member.role });
+}
+
+function randomCode() {
+  const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const bytes = new Uint8Array(12);
+  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  return [...bytes].map((x) => alphabet[x % alphabet.length]).join('');
+}
+
+/** Одноразовое приглашение. Руководитель приглашает саппортов, сотрудник сети — всех. */
+export async function createInvite(exchangerId, role = MEMBER, actor) {
+  role = MEMBER;
+  if (!isAdmin(actor) && !(await memberRole(exchangerId, actor))) throw new UserError('Приглашать может только сотрудник этой команды.');
+  const t = now();
+  const code = randomCode();
+  await insert('invites', { code, exchanger_id: exchangerId, role, created_by: actor, created_at: t, expires_at: t + INVITE_TTL_HOURS * 3600 });
+  await audit(actor, 'invite_created', 'exchanger', exchangerId, { role });
+  return code;
+}
+
+/** Принять приглашение. Возвращает { ex, role } или бросает UserError. */
+export async function acceptInvite(code, from) {
+  const inv = await q.get('SELECT * FROM invites WHERE code = :c', { ':c': String(code || '').trim().toLowerCase() });
+  if (!inv) throw new UserError('Приглашение не найдено. Попросите новую ссылку.');
+  if (inv.used_by) throw new UserError('Это приглашение уже использовано. Попросите новую ссылку.');
+  if (inv.expires_at < now()) throw new UserError('Срок приглашения истёк. Попросите новую ссылку.');
+  const ex = await byId('exchangers', inv.exchanger_id);
+  if (!ex) throw new UserError('Обменник больше не существует.');
+  const busy = await q.get(
+    `SELECT o.id FROM orders o JOIN clients c ON c.id = o.client_id
+      WHERE c.tg_id = :t AND o.status IN (:a, :b, :c)`,
+    { ':t': from.id, ':a': S.awaiting, ':b': S.issued, ':c': S.receiptReceived },
+  );
+  if (busy) throw new UserError(`Сначала завершите свою заявку №${busy.id}.`);
+  const r = await q.run('UPDATE invites SET used_by = :u, used_at = :t WHERE id = :id AND used_by IS NULL', { ':u': from.id, ':t': now(), ':id': inv.id });
+  if (r.rowsAffected !== 1) throw new UserError('Это приглашение уже использовано.');
+  await rememberPerson(from);
+  await setMember(ex.id, from.id, inv.role, from.id);
+  await audit(from.id, 'invite_accepted', 'exchanger', ex.id, { role: inv.role, invited_by: inv.created_by });
+  const who = ui.esc(await personName(from.id));
+  const text = `👋 ${ui.b(who)} теперь в команде «${ui.esc(ex.name)}» (${ROLE[inv.role]}).`;
+  if (ex.chat_id) await ui.toChat(ex.chat_id, text);
+  await ui.toAdmins(text);
+  if (inv.created_by && !isAdmin(inv.created_by)) await ui.html(inv.created_by, text);
+  return { ex, role: inv.role };
+}
+
+// ---------- роль по Telegram ID или @username ----------
+
+/** «@Ivan_Petrov», «ivan_petrov», «t.me/ivan_petrov» → «ivan_petrov»; иначе null. */
+export function normUsername(raw) {
+  const s = String(raw || '').trim().replace(/^(https?:\/\/)?t\.me\//i, '');
+  const m = /^@?([a-z][a-z0-9_]{3,31})$/i.exec(s);
+  return m ? m[1].toLowerCase() : null;
+}
+
+async function checkGrant(exchangerId, actor) {
+  if (isAdmin(actor)) return;
+  if (!(await memberRole(exchangerId, actor))) throw new UserError('Добавлять сотрудников может только сотрудник этой команды.');
+}
+
+async function announceMember(ex, tgId, role, actor) {
+  const text = `👋 ${ui.b(await personName(tgId))} теперь в команде «${ui.esc(ex.name)}» (${ROLE[role]}).`;
+  if (ex.chat_id) await ui.toChat(ex.chat_id, text);
+  await ui.toAdmins(text);
+  if (actor && !isAdmin(actor) && actor !== tgId) await ui.html(actor, text);
+}
+
+/**
+ * Выдать роль по Telegram ID или @username.
+ * Если человек с таким username уже писал боту, роль выдаётся сразу.
+ * Иначе роль ждёт PENDING_ROLE_TTL_HOURS и включается, когда он напишет боту.
+ * Возвращает { status: 'added', tgId } или { status: 'pending', username }.
+ */
+export async function grantRole(exchangerId, who, role = MEMBER, actor) {
+  role = MEMBER;
+  await checkGrant(exchangerId, actor);
+  const ex = await byId('exchangers', exchangerId);
+  if (!ex) throw new UserError('Обменник не найден.');
+  const raw = String(who || '').trim();
+  let tgId = /^\d{1,15}$/.test(raw) ? Number(raw) : null;
+  let username = null;
+  if (!tgId) {
+    username = normUsername(raw);
+    if (!username) throw new UserError('Нужен @username (от 5 символов: буквы, цифры, _) или числовой Telegram ID.');
+    const p = await q.get('SELECT tg_id FROM people WHERE LOWER(username) = :u ORDER BY seen_at DESC', { ':u': username });
+    tgId = p?.tg_id ?? null;
+  }
+  if (tgId) {
+    await setMember(ex.id, tgId, role, actor);
+    await announceMember(ex, tgId, role, actor);
+    return { status: 'added', tgId };
+  }
+  const t = now();
+  await q.run('DELETE FROM pending_roles WHERE username = :u AND exchanger_id = :e AND used_by IS NULL', { ':u': username, ':e': ex.id });
+  await insert('pending_roles', { username, exchanger_id: ex.id, role, created_by: actor, created_at: t, expires_at: t + PENDING_ROLE_TTL_HOURS * 3600 });
+  await audit(actor, 'role_pending', 'exchanger', ex.id, { username, role });
+  return { status: 'pending', username };
+}
+
+export const pendingOf = (exchangerId) =>
+  q.all('SELECT * FROM pending_roles WHERE exchanger_id = :e AND used_by IS NULL AND expires_at >= :t ORDER BY id', { ':e': exchangerId, ':t': now() });
+
+export async function cancelPending(p, actor) {
+  await checkGrant(p.exchanger_id, actor);
+  await q.run('DELETE FROM pending_roles WHERE id = :id AND used_by IS NULL', { ':id': p.id });
+  await audit(actor, 'role_pending_cancelled', 'exchanger', p.exchanger_id, { username: p.username });
+}
+
+/** Включить роли, ждущие этот @username. Возвращает список { ex, role }. */
+export async function activatePendingRoles(from) {
+  const u = normUsername(from?.username);
+  if (!u) return [];
+  const rows = await q.all('SELECT * FROM pending_roles WHERE username = :u AND used_by IS NULL AND expires_at >= :t ORDER BY id', { ':u': u, ':t': now() });
+  if (!rows.length) return [];
+  const busy = await q.get(
+    `SELECT o.id FROM orders o JOIN clients c ON c.id = o.client_id
+      WHERE c.tg_id = :t AND o.status IN (:a, :b, :c)`,
+    { ':t': from.id, ':a': S.awaiting, ':b': S.issued, ':c': S.receiptReceived },
+  );
+  if (busy) return []; // включим после завершения его заявки
+  const done = [];
+  for (const p of rows) {
+    const r = await q.run('UPDATE pending_roles SET used_by = :u, used_at = :t WHERE id = :id AND used_by IS NULL', { ':u': from.id, ':t': now(), ':id': p.id });
+    if (r.rowsAffected !== 1) continue;
+    const ex = await byId('exchangers', p.exchanger_id);
+    if (!ex) continue;
+    await setMember(ex.id, from.id, p.role, p.created_by);
+    await audit(from.id, 'role_activated', 'exchanger', ex.id, { username: u, role: p.role });
+    await announceMember(ex, from.id, p.role, p.created_by);
+    done.push({ ex, role: p.role });
+  }
+  return done;
+}
+
+// ---------- обменники, получатели, банки ----------
+
+export async function addExchanger(name, rate, actor) {
+  const max = await q.get('SELECT MAX(priority) AS p FROM exchangers');
+  const priority = (max?.p ?? 0) + 1;
+  const id = await insert('exchangers', { name, priority, rate, active: 1, created_at: now() });
+  await insert('rate_history', { exchanger_id: id, rate, changed_by: actor, changed_at: now() });
+  await audit(actor, 'exchanger_added', 'exchanger', id, { name });
+  return id;
+}
+
+/** Курс меняет сотрудник сети или руководитель команды. */
+export async function changeRate(ex, rate, actor) {
+  if (!(await canManage(actor, ex.id))) throw new UserError('Менять курс может руководитель команды.');
+  await setRate(ex, rate, actor);
+  if (!isAdmin(actor)) await ui.toAdmins(`📈 Курс «${ui.esc(ex.name)}»: ${ui.esc(ex.rate)} → ${ui.b(rate)} (${ui.esc(await personName(actor))}).`);
+}
+
+/**
+ * Получателя (ООО/АО/ПАО или ИП с верным ИНН) заводит сотрудник команды
+ * обменника или сотрудник сети. Он сразу начинает принимать оплату;
+ * сотрудник сети получает уведомление и может отключить его одной кнопкой.
+ */
+export async function addPayee(exchangerId, name, inn, actor) {
+  const ex = await byId('exchangers', exchangerId);
+  if (!ex) throw new UserError('Обменник не найден.');
+  if (!(await canManage(actor, ex.id))) throw new UserError('Получателя заводит сотрудник команды этого обменника.');
+  const k = payeeKind(name, inn);
+  if (k.error) throw new UserError(k.error);
+  const dup = await q.get('SELECT id FROM payees WHERE exchanger_id = :e AND inn = :i', { ':e': ex.id, ':i': k.inn });
+  if (dup) throw new UserError(`Получатель с ИНН ${k.inn} у этого обменника уже есть (№${dup.id}).`);
+  const id = await insert('payees', { exchanger_id: ex.id, receipt_name: name.trim(), inn: k.inn, active: 1 });
+  await audit(actor, 'payee_added', 'payee', id, { name, inn: k.inn, kind: k.kind });
+  if (!isAdmin(actor)) {
+    await ui.toAdmins([
+      `🏢 ${ui.b(`Команда «${ex.name}» завела получателя`)}`,
+      '',
+      `Имя в чеке: ${ui.b(name.trim())}`,
+      `ИНН: ${ui.code(k.inn)} · ${k.kind === 'ИП' ? 'ИП' : 'юрлицо'}`,
+      `Завёл: ${ui.esc(await personName(actor))}`,
+      '',
+      'Счета, которые команда ему добавит, сразу выдаются клиентам. Если это не юрлицо или ИП самого обменника, отключите его.',
+    ].join('\n'), { reply_markup: ui.kb([[ui.btn('⛔ Отключить получателя', `a:pyon:${id}`)]]) });
+  }
+  return id;
+}
+
+export const accountWithNames = (id) =>
+  q.get(
+    `SELECT a.*, b.name AS bank_name, p.receipt_name AS payee_name, p.inn AS payee_inn, p.exchanger_id
+       FROM accounts a JOIN payees p ON p.id = a.payee_id JOIN banks b ON b.id = a.bank_id WHERE a.id = :a`,
+    { ':a': id },
+  );
+
+export const ACC_STATUS = { active: '🟢 выдаётся', disabled: '⚪️ выключен', suspended: '🔴 приостановлен сетью' };
+export const accLabel = (a) => `${a.bank_name} ${formatPhone(a.phone10)}`;
+
+// ---------- выплаты USDT ----------
+
+/** Сумма USDT к выплате по курсу заявки, строкой «157.07». */
+export const usdtDue = (order) => ui.usdt(order.amount, order.rate);
+
+export const payoutOf = (orderId) => q.get('SELECT * FROM payouts WHERE order_id = :o', { ':o': orderId });
+
+/** Принятые заявки клиента, по которым USDT ещё не выплачены. */
+export const unpaidOrders = (clientId) =>
+  q.all(
+    `SELECT o.* FROM orders o LEFT JOIN payouts p ON p.order_id = o.id
+      WHERE o.status = :s AND p.id IS NULL ${clientId ? 'AND o.client_id = :c' : ''} ORDER BY o.id`,
+    clientId ? { ':s': S.accepted, ':c': clientId } : { ':s': S.accepted },
+  );
+
+export async function payoutText(order) {
+  const d = await orderDetails(order);
+  const uname = (await q.get('SELECT username FROM people WHERE tg_id = :t', { ':t': d.client.tg_id }))?.username;
+  const wallet = await walletOf(d.client.id);
+  return [
+    `💸 ${ui.b(`К выплате · заявка №${order.id}`)}`,
+    '',
+    `💰 Получено: ${ui.b(ui.rub(order.amount))} · курс ${ui.esc(order.rate)}`,
+    `🪙 К выплате: ${ui.b(`${usdtDue(order) ?? '—'} USDT`)}`,
+    `👤 Клиент: ${ui.esc(d.client.name)}${uname ? ` · @${ui.esc(uname)}` : ''} · ID ${ui.code(d.client.tg_id)}`,
+    `🏪 Обменник: ${ui.esc(d.exchangerName)}`,
+    wallet ? `👛 Кошелёк: ${walletHtml(wallet)}` : '⚠️ Клиент не указал кошелёк USDT. Попросите указать его в профиле.',
+    '',
+    'Когда USDT отправлены клиенту, подтвердите выплату — клиенту придёт уведомление.',
+  ].join('\n');
+}
+
+export const payoutButtons = (order) =>
+  ui.kb([
+    [ui.btn(`✅ Выплачено ${usdtDue(order) ?? ''} USDT`, `po:${order.id}`)],
+    [ui.btn('✏️ Другая сумма или хеш', `i:po:${order.id}`)],
+    [ui.btn('🪪 Профиль клиента', `m:pfo:${order.id}`)],
+  ]);
+
+/** Заявка принята — сотруднику сети приходит карточка выплаты. */
+export async function payoutDue(order) {
+  const fresh = await byId('orders', order.id);
+  const text = await payoutText(fresh);
+  await ui.toAdmins(text, { reply_markup: payoutButtons(fresh) });
+}
+
+const USDT_RE = /^\d+([.,]\d{1,6})?$/;
+
+/**
+ * Сотрудник сети подтверждает выплату USDT по заявке.
+ * usdt — строка суммы (по умолчанию по курсу заявки), tx — хеш, если есть.
+ */
+export async function confirmPayout(order, actor, usdt = null, tx = null) {
+  if (!isAdmin(actor)) throw new UserError('Подтверждает выплату сотрудник сети.');
+  if (order.status !== S.accepted) throw new UserError('Заявка не принята: выплачивать по ней рано.');
+  if (await payoutOf(order.id)) throw new UserError('Выплата по этой заявке уже подтверждена.');
+  const amount = String(usdt ?? usdtDue(order) ?? '').replace(',', '.');
+  if (!USDT_RE.test(amount) || !(Number(amount) > 0)) throw new UserError('Сумма USDT указана неверно. Пример: 157.07');
+  const hash = tx ? String(tx).trim().slice(0, 120) : null;
+  const wallet = await walletOf(order.client_id);
+  try {
+    await insert('payouts', { order_id: order.id, client_id: order.client_id, usdt: amount, tx: hash, wallet: walletLabel(wallet), confirmed_by: actor, confirmed_at: now() });
+  } catch (e) {
+    throw new UserError('Выплата по этой заявке уже подтверждена.');
+  }
+  await audit(actor, 'payout_confirmed', 'order', order.id, { usdt: amount, tx: hash });
+  const client = await byId('clients', order.client_id);
+  await ui.toClient(client.tg_id, [
+    `💸 ${ui.b(`Отправлено ${amount} USDT`)}${wallet ? ` на ${walletShort(wallet)}` : ''}`,
+    `Заявка №${order.id}${hash ? ` · хеш ${ui.code(hash)}` : ''}`,
+  ].join('\n'));
+  const ex = order.exchanger_id ? await byId('exchangers', order.exchanger_id) : null;
+  if (ex?.chat_id) await ui.toChat(ex.chat_id, `💸 Выплата по ${ui.b(`заявке №${order.id}`)} подтверждена: ${ui.esc(amount)} USDT.`);
+  return { usdt: amount, tx: hash };
+}
+
+/** Сколько USDT клиент получил всего (сумма подтверждённых выплат). */
+export async function usdtReceived(clientId) {
+  const rows = await q.all('SELECT usdt FROM payouts WHERE client_id = :c', { ':c': clientId });
+  return rows.reduce((x, r) => x + Number(r.usdt), 0);
+}
+
+// ---------- кошелёк USDT клиента ----------
+
+export const NETWORKS = ['TRC20', 'ERC20', 'BEP20'];
+
+/**
+ * Разбор адреса: TRON (T…, 34 символа base58) → TRC20;
+ * 0x + 40 hex → EVM, сеть (ERC20 или BEP20) выбирает клиент.
+ * Возвращает { network } | { evm: true } | null.
+ */
+export function parseWallet(raw) {
+  const a = String(raw || '').trim();
+  if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(a)) return { network: 'TRC20', address: a };
+  if (/^0x[0-9a-fA-F]{40}$/.test(a)) return { evm: true, address: a };
+  return null;
+}
+
+export const walletOf = (clientId) => q.get('SELECT * FROM wallets WHERE client_id = :c', { ':c': clientId });
+export const walletLabel = (w) => (w ? `${w.label ? `${w.label} · ` : ''}${w.network} ${w.address}` : null);
+/** «Binance» · TRC20 T… в HTML. */
+export const walletHtml = (w) => `${w.label ? `«${ui.esc(w.label)}» · ` : ''}${ui.b(w.network)} ${ui.code(w.address)}`;
+
+/** Название кошелька: до 32 символов, одной строкой. Пустое убирает название. */
+export async function setWalletLabel(client, raw) {
+  const w = await walletOf(client.id);
+  if (!w) throw new UserError('Сначала укажите кошелёк.');
+  const label = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (label.length > 32) throw new UserError('Название длиннее 32 символов. Пришлите покороче.');
+  await q.run('UPDATE wallets SET label = :l, updated_at = :t WHERE id = :id', { ':l': label || null, ':t': now(), ':id': w.id });
+  await audit(client.tg_id, 'wallet_label', 'client', client.id, { old: w.label, new: label || null });
+  return label || null;
+}
+
+export async function setWallet(client, network, address) {
+  if (!NETWORKS.includes(network)) throw new UserError('Неизвестная сеть.');
+  const p = parseWallet(address);
+  if (!p || (p.network && p.network !== network) || (p.evm && network === 'TRC20')) throw new UserError('Адрес не подходит для этой сети.');
+  const old = await walletOf(client.id);
+  await q.run(
+    `INSERT INTO wallets (client_id, network, address, updated_at) VALUES (:c, :n, :a, :t)
+     ON CONFLICT(client_id) DO UPDATE SET network = excluded.network, address = excluded.address, label = NULL, updated_at = excluded.updated_at`,
+    { ':c': client.id, ':n': network, ':a': p.address, ':t': now() },
+  );
+  await audit(client.tg_id, old ? 'wallet_changed' : 'wallet_set', 'client', client.id, { old: walletLabel(old), new: `${network} ${p.address}` });
+  // Если есть невыплаченные заявки, сеть должна знать о смене кошелька
+  if (old && (await unpaidOrders(client.id)).length) {
+    await ui.toAdmins(`👛 Клиент ${ui.b(client.name)} (ID ${ui.code(client.tg_id)}) сменил кошелёк при невыплаченных заявках:\nбыло ${ui.code(walletLabel(old))}\nстало ${ui.code(`${network} ${p.address}`)}`);
+  }
+}
+
+/** Кошелёк коротко: название или «TRC20 TQrZ…Z9xYq». HTML. */
+export const walletShort = (w) => (w.label ? ui.esc(w.label) : `${ui.esc(w.network)} ${ui.code(`${w.address.slice(0, 4)}…${w.address.slice(-5)}`)}`);
+
+/** Клиенту: оплата подтверждена, куда придут USDT. */
+export async function acceptedText(order, client) {
+  const w = await walletOf(client.id);
+  const u = usdtDue(order);
+  const sum = u ? ` ${ui.b(`≈${u} USDT`)}` : ' USDT';
+  return w
+    ? `✅ Оплата подтверждена. Отправим${sum} на ${walletShort(w)}.`
+    : `✅ Оплата подтверждена. Чтобы получить${sum}, укажите кошелёк: ${ui.b('🪪 Профиль')} → «Кошелёк».`;
+}
+

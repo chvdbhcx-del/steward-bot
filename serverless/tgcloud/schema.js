@@ -119,3 +119,80 @@ export const auditLog = table('audit_log', {
   entityId: integer('entity_id'),
   data: text('data').notNull().default('{}'),
 });
+
+// Одноразовые приглашения в команду обменника (ссылка t.me/<бот>?start=inv_<код>)
+export const invites = table('invites', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  code: text('code').notNull().unique(),
+  exchangerId: integer('exchanger_id').notNull(),
+  role: text('role').notNull(), // support | lead
+  createdBy: integer('created_by').notNull(),
+  createdAt: integer('created_at').notNull(),
+  expiresAt: integer('expires_at').notNull(),
+  usedBy: integer('used_by'),
+  usedAt: integer('used_at'),
+});
+
+// Имена пользователей Telegram для списков (команда, клиенты)
+export const people = table('people', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  tgId: integer('tg_id').notNull().unique(),
+  name: text('name').notNull(),
+  username: text('username'),
+  seenAt: integer('seen_at').notNull(),
+});
+
+// Шаг меню, который ждёт ввода текста (курс, телефон, название…)
+export const dialogs = table('dialogs', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  tgId: integer('tg_id').notNull().unique(),
+  kind: text('kind').notNull(),
+  data: text('data').notNull().default('{}'),
+  messageId: integer('message_id'),
+  createdAt: integer('created_at').notNull(),
+});
+
+// Роль, выданная по @username человеку, который ещё не писал боту.
+// Включается, когда человек с этим username впервые напишет боту.
+export const pendingRoles = table('pending_roles', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  username: text('username').notNull(), // без @, в нижнем регистре
+  exchangerId: integer('exchanger_id').notNull(),
+  role: text('role').notNull(), // support | lead
+  createdBy: integer('created_by').notNull(),
+  createdAt: integer('created_at').notNull(),
+  expiresAt: integer('expires_at').notNull(),
+  usedBy: integer('used_by'),
+  usedAt: integer('used_at'),
+}, (t) => ({ userIdx: index('idx_pending_roles_username').on(t.username) }));
+
+// Выплата USDT клиенту по принятой заявке. Подтверждает сотрудник сети
+// после того, как USDT отправлены; клиенту уходит уведомление.
+export const payouts = table('payouts', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  orderId: integer('order_id').notNull().unique(),
+  clientId: integer('client_id').notNull(),
+  usdt: text('usdt').notNull(), // строкой, «157.07»
+  tx: text('tx'), // хеш транзакции, если указан
+  wallet: text('wallet'), // кошелёк клиента на момент выплаты, «TRC20 T…»
+  confirmedBy: integer('confirmed_by').notNull(),
+  confirmedAt: integer('confirmed_at').notNull(),
+}, (t) => ({ clientIdx: index('idx_payouts_client').on(t.clientId) }));
+
+// Кошелёк USDT клиента для выплат. Клиент указывает его сам в профиле.
+export const wallets = table('wallets', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  clientId: integer('client_id').notNull().unique(),
+  network: text('network').notNull(), // TRC20 | ERC20 | BEP20
+  address: text('address').notNull(),
+  label: text('label'), // название кошелька от клиента, «Binance», «Основной»
+  updatedAt: integer('updated_at').notNull(),
+});
+
+// Банк, из которого клиент будет платить: вторая строка заявки («15000\nСбер»).
+// Заявка уходит только тем обменникам, у кого есть счёт в этом банке.
+export const orderBanks = table('order_banks', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  orderId: integer('order_id').notNull().unique(),
+  bankId: integer('bank_id').notNull(),
+});

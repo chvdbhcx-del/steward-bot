@@ -15,8 +15,8 @@ export async function freshWorld() {
   const tbank = await ins("INSERT INTO banks (name, synonyms) VALUES ('Т-Банк', :s)", { ':s': JSON.stringify(['Тинькофф']) });
   const ex1 = await ins("INSERT INTO exchangers (name, chat_id, priority, rate, active, created_at) VALUES ('Alpha', -1001, 1, '95.50', 1, :t)", { ':t': t });
   const ex2 = await ins("INSERT INTO exchangers (name, chat_id, priority, rate, active, created_at) VALUES ('Beta', -1002, 2, '96.00', 1, :t)", { ':t': t });
-  const p1 = await ins("INSERT INTO payees (exchanger_id, receipt_name, active) VALUES (:e, 'ИП Иванов Иван Иванович', 1)", { ':e': ex1 });
-  const p2 = await ins("INSERT INTO payees (exchanger_id, receipt_name, active) VALUES (:e, 'ООО Бета', 1)", { ':e': ex2 });
+  const p1 = await ins("INSERT INTO payees (exchanger_id, receipt_name, inn, active) VALUES (:e, 'ИП Иванов Иван Иванович', '770000000082', 1)", { ':e': ex1 });
+  const p2 = await ins("INSERT INTO payees (exchanger_id, receipt_name, inn, active) VALUES (:e, 'ООО Бета', '7700000009', 1)", { ':e': ex2 });
   const a1 = await ins("INSERT INTO accounts (payee_id, phone10, bank_id, status, updated_at) VALUES (:p, '9123456789', :b, 'active', :t)", { ':p': p1, ':b': sber, ':t': t });
   const a2 = await ins("INSERT INTO accounts (payee_id, phone10, bank_id, status, updated_at) VALUES (:p, '9001112233', :b, 'active', :t)", { ':p': p2, ':b': tbank, ':t': t });
   await db.run("INSERT INTO team_members (exchanger_id, tg_id, role) VALUES (:e, 11, 'support'), (:e, 10, 'lead'), (:e2, 21, 'support')", { ':e': ex1, ':e2': ex2 });
