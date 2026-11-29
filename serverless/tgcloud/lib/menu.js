@@ -44,6 +44,7 @@ async function scrHome(user) {
     const today = await q.get('SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN status = :acc THEN amount END), 0) AS sum FROM orders WHERE created_at >= :t', { ':t': todayStart(), ':acc': S.accepted });
     const review = await q.get('SELECT COUNT(*) AS n FROM orders WHERE status = :s', { ':s': S.adminReview });
     const waiting = await q.get('SELECT COUNT(*) AS n FROM orders WHERE status IN (:a, :b)', { ':a': S.receiptReceived, ':b': S.receiptMatched });
+    const unpaid = (await sv.unpaidOrders()).length;
     return {
       text: [
         `🛠 ${b('Панель сотрудника сети')}`,
@@ -52,9 +53,11 @@ async function scrHome(user) {
         `📋 Заявок сегодня: ${today.n} · принято ${esc(ui.rub(today.sum))}`,
         `🧾 Чеков у команд на проверке: ${waiting.n}`,
         review.n ? `🛑 Ждут вашего решения: ${b(review.n)}` : '✅ Спорных заявок нет',
+        unpaid ? `💸 Ждут выплаты USDT: ${b(unpaid)}` : '💸 Невыплаченных заявок нет',
       ].join('\n'),
       markup: kb([
         [btn('🏪 Обменники', 'm:exs'), btn('📋 Заявки', 'm:ord:today')],
+        ...(unpaid ? [[btn(`💸 К выплате (${unpaid})`, 'm:ord:payout')]] : []),
         [btn('🏦 Банки', 'm:banks'), btn('👤 Клиенты', 'm:cl')],
         [btn('🔎 Найти пользователя', 'i:find'), btn('🪪 Мой профиль', `m:pf:${user}`)],
         [btn('🔄 Обновить', 'm:home')],
@@ -322,6 +325,7 @@ const ORDER_FILTERS = {
   review: { title: 'Ждут вас', where: 'o.status = :s', params: () => ({ ':s': S.adminReview }) },
   team: { title: 'Чек у команды', where: 'o.status IN (:a, :b)', params: () => ({ ':a': S.receiptReceived, ':b': S.receiptMatched }) },
   open: { title: 'В работе', where: 'o.status IN (:a, :b)', params: () => ({ ':a': S.awaiting, ':b': S.issued }) },
+  payout: { title: 'К выплате', where: 'o.status = :s AND o.id NOT IN (SELECT order_id FROM payouts)', params: () => ({ ':s': S.accepted }) },
 };
 const STATUS_ICON = {
   [S.awaiting]: '🕐', [S.issued]: '💳', [S.receiptReceived]: '🧾', [S.receiptMatched]: '🧾',
@@ -340,6 +344,7 @@ async function scrOrders(user, f = 'today') {
     markup: kb([
       Object.entries(ORDER_FILTERS).slice(0, 2).map(([k, v]) => btn(`${k === f ? '• ' : ''}${v.title}`, `m:ord:${k}`)),
       Object.entries(ORDER_FILTERS).slice(2).map(([k, v]) => btn(`${k === f ? '• ' : ''}${v.title}`, `m:ord:${k}`)),
+      ...(f === 'payout' ? rows2(rows.slice(0, 10).map((o) => btn(`💸 №${o.id} · ${formatAmount(o.amount)} ₽`, `m:po:${o.id}`))) : []),
       home(),
     ]),
   };
@@ -377,6 +382,7 @@ const ORDER_SHORT = (o) => `${STATUS_ICON[o.status] || '•'} №${o.id} · ${es
 export async function scrProfile(viewer, tgId) {
   const admin = isAdmin(viewer);
   const self = viewer === tgId;
+  let clientUnpaid = [];
   const memberships = await q.all('SELECT m.*, e.name AS ex_name FROM team_members m JOIN exchangers e ON e.id = m.exchanger_id WHERE m.tg_id = :t ORDER BY e.priority, e.id', { ':t': tgId });
   let leadOf = [];
   if (!admin && !self) {
@@ -428,15 +434,23 @@ export async function scrProfile(viewer, tgId) {
     );
     const active = await q.get('SELECT * FROM orders WHERE client_id = :c AND status IN (:a, :b, :r, :v) ORDER BY id DESC', { ':c': client.id, ':a': S.awaiting, ':b': S.issued, ':r': S.receiptReceived, ':v': S.adminReview });
     const last = await q.all('SELECT * FROM orders WHERE client_id = :c ORDER BY id DESC LIMIT 5', { ':c': client.id });
+    const usdtGot = await sv.usdtReceived(client.id);
+    const unpaid = await sv.unpaidOrders(client.id);
+    const unpaidUsdt = unpaid.reduce((x, o) => x + Number(sv.usdtDue(o) || 0), 0);
     lines.push('', b('Обмены'),
       `📋 Заявок: ${st.n}, успешных: ${st.ok}`,
       `💰 Обменяно: ${b(ui.rub(st.sum))}`,
+      `🪙 Получено USDT: ${b(usdtGot.toFixed(2))}`,
+      unpaid.length ? `💸 Ждёт выплаты: ${unpaid.length} ${unpaid.length === 1 ? 'заявка' : 'заявки'} · ≈ ${esc(unpaidUsdt.toFixed(2))} USDT` : null,
       st.first ? `📅 Первая заявка: ${esc(ui.dateTime(st.first).slice(0, 10))}` : null,
       active ? `⏳ Сейчас: ${b(`заявка №${active.id}`)} · ${esc(active.status.toLowerCase())}` : null);
-    if (last.length) lines.push('', b('Последние заявки'), ...last.map(ORDER_SHORT));
+    const paid = new Set((await q.all('SELECT order_id FROM payouts WHERE client_id = :c', { ':c': client.id })).map((r) => r.order_id));
+    if (last.length) lines.push('', b('Последние заявки'), ...last.map((o) => ORDER_SHORT(o) + (paid.has(o.id) ? ' · 💸 выплачено' : o.status === S.accepted ? ' · ждёт выплаты' : '')));
+    if (admin) clientUnpaid = unpaid;
   }
 
   const rows = [];
+  if (admin) rows.push(...rows2(clientUnpaid.slice(0, 4).map((o) => btn(`💸 Выплата №${o.id} · ${sv.usdtDue(o)} USDT`, `m:po:${o.id}`))));
   if (admin && client && !memberships.length) rows.push([btn(client.active ? '⛔ Отключить клиента' : '✅ Включить клиента', `a:clt:${tgId}`)]);
   for (const m of memberships) {
     const canRm = !self && (admin || (m.role === 'support' && leadOf.some((x) => x.id === m.id)));
@@ -447,6 +461,20 @@ export async function scrProfile(viewer, tgId) {
   else if (!self && leadOf.length) rows.push(back(`m:team:${leadOf[0].exchanger_id}`, '⬅️ К команде'));
   else if (memberships.length || admin) rows.push(home());
   return { text: lines.filter((x) => x !== null).join('\n'), markup: kb(rows) };
+}
+
+async function scrPayout(user, orderId) {
+  need(isAdmin(user));
+  const o = await byId('orders', orderId);
+  need(o, 'Заявка не найдена.');
+  const done = await sv.payoutOf(o.id);
+  if (done) {
+    return {
+      text: `💸 ${b(`Заявка №${o.id}`)}\n\nВыплата подтверждена: ${b(`${done.usdt} USDT`)}${done.tx ? `\nХеш: ${code(done.tx)}` : ''}\n${esc(ui.dateTime(done.confirmed_at))}`,
+      markup: kb([[btn('🪪 Профиль клиента', `m:pfo:${o.id}`)], home()]),
+    };
+  }
+  return { text: await sv.payoutText(o), markup: sv.payoutButtons(o) };
 }
 
 /** Найти Telegram ID по «123456» или «@username». */
@@ -472,6 +500,7 @@ const PROMPTS = {
   accedit: 'Пришлите новый номер телефона для СБП. Например: +7 912 345-67-89',
   banknew: 'Пришлите название банка. Синонимы можно добавить через «|», например:\nСбербанк | Сбер, СберБанк Онлайн',
   banksyn: 'Пришлите синонимы через запятую, например: Сбер, СберБанк Онлайн',
+  po: 'Пришлите сумму USDT и, если есть, хеш транзакции через пробел. Например:\n157.07 0x3f2a…',
   find: 'Пришлите @username или Telegram ID пользователя.',
   mbr: 'Пришлите @username саппорта (или его Telegram ID).',
   mbrl: 'Пришлите @username руководителя (или его Telegram ID).',
@@ -483,7 +512,7 @@ async function startInput(cb, kind, data) {
   const user = cb.from.id;
   // Проверка прав до запроса ввода
   if (['rate', 'mbr'].includes(kind)) need(await sv.canManage(user, data.ex));
-  if (['prio', 'exnew', 'payee', 'banknew', 'banksyn', 'cloff', 'clon', 'mbrl', 'find'].includes(kind)) need(isAdmin(user));
+  if (['prio', 'exnew', 'payee', 'banknew', 'banksyn', 'cloff', 'clon', 'mbrl', 'find', 'po'].includes(kind)) need(isAdmin(user));
   if (kind === 'accadd') { const p = await byId('payees', data.payee); need(p && (await sv.canManage(user, p.exchanger_id))); }
   if (kind === 'accedit') { const a = await sv.accountWithNames(data.acc); need(a && (await sv.canManage(user, a.exchanger_id))); }
   await saveDialog(user, kind, data, cb.message.message_id);
@@ -592,6 +621,15 @@ export async function handleInput(msg) {
         await audit(user, 'bank_synonyms', 'bank', data.bank, { new: list });
         await clearDialog(user);
         return show(chat, null, await scrBanks(user)).then(() => true);
+      }
+      case 'po': {
+        const [amount, ...rest] = text.split(/\s+/);
+        const o = await byId('orders', data.order);
+        need(o, 'Заявка не найдена.');
+        const r = await sv.confirmPayout(o, user, amount, rest.join(' ') || null);
+        await clearDialog(user);
+        await ui.html(chat, `✅ Выплата по заявке №${o.id} подтверждена: ${b(`${r.usdt} USDT`)}. Клиент уведомлён.`);
+        return show(chat, null, await scrProfile(user, (await byId('clients', o.client_id)).tg_id)).then(() => true);
       }
       case 'find': {
         const id = await findUser(text);
@@ -730,11 +768,17 @@ async function screen(user, name, x) {
     case 'ord': return scrOrders(user, x);
     case 'cl': return scrClients(user);
     case 'pf': return scrProfile(user, Number(x));
+    case 'pfo': {
+      const o = await byId('orders', Number(x));
+      need(o, 'Заявка не найдена.');
+      return scrProfile(user, (await byId('clients', o.client_id)).tg_id);
+    }
+    case 'po': return scrPayout(user, Number(x));
     default: return null;
   }
 }
 
-const INPUT_KEYS = { mbr: 'ex', mbrl: 'ex', rate: 'ex', prio: 'ex', payee: 'ex', accadd: 'payee', accedit: 'acc', banksyn: 'bank' };
+const INPUT_KEYS = { po: 'order', mbr: 'ex', mbrl: 'ex', rate: 'ex', prio: 'ex', payee: 'ex', accadd: 'payee', accedit: 'acc', banksyn: 'bank' };
 
 /** Кнопки меню: m:… (экран), a:… (действие), i:… (ввод), bk:… (банк), x (отмена). */
 export async function onMenuCallback(cb, parts) {

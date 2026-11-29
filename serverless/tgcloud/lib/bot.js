@@ -232,6 +232,19 @@ export async function onCallback(cb) {
     await ui.setCaption(cb.message, ui.receiptCaption(d, notes, verdict));
     return ui.answer(cb, flag ? 'Заявка принята.' : 'Передано сотруднику сети.');
   }
+  if (kind === 'po') {
+    if (!isAdmin(user)) return ui.answer(cb, 'Только для сотрудника сети.', true);
+    const order = await byId('orders', id);
+    if (!order) return ui.answer(cb, 'Заявка не найдена.', true);
+    try {
+      const r = await sv.confirmPayout(order, user);
+      await appendVerdict(cb.message, `✅ ${ui.b(`Выплачено ${r.usdt} USDT`)} — ${ui.esc(who)}, ${ui.hhmm(now())}. Клиент уведомлён.`);
+      return ui.answer(cb, 'Выплата подтверждена, клиент уведомлён.');
+    } catch (e) {
+      if (e instanceof sv.UserError) return ui.answer(cb, e.message, true);
+      throw e;
+    }
+  }
   if (kind === 'rv') {
     if (!isAdmin(user)) return ui.answer(cb, 'Только для сотрудника сети.', true);
     const order = await byId('orders', id);

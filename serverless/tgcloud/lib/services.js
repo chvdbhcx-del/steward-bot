@@ -305,7 +305,8 @@ export async function teamConfirm(order, tgId, received) {
   if (received) {
     await setStatus(order, S.accepted);
     await audit(tgId, 'payment_confirmed', 'order', order.id);
-    await ui.toClient(client.tg_id, `✅ ${ui.b(`Заявка №${order.id} принята`)}: обменник подтвердил поступление ${ui.esc(ui.rub(order.amount))}.`);
+    await ui.toClient(client.tg_id, `✅ ${ui.b(`Заявка №${order.id} принята`)}: обменник подтвердил поступление ${ui.esc(ui.rub(order.amount))}. Когда USDT будут отправлены, я сообщу.`);
+    await payoutDue(order);
   } else {
     await setStatus(order, S.adminReview);
     await audit(tgId, 'payment_not_received', 'order', order.id);
@@ -325,7 +326,8 @@ export async function adminDecide(order, adminId, accept) {
   if (accept) {
     await setStatus(order, S.accepted);
     if (ex?.chat_id) await ui.toChat(ex.chat_id, `✅ Сотрудник сети принял чек по ${ui.b(`заявке №${order.id}`)}.`);
-    await ui.toClient(client.tg_id, `✅ ${ui.b(`Заявка №${order.id} принята`)}.`);
+    await ui.toClient(client.tg_id, `✅ ${ui.b(`Заявка №${order.id} принята`)}. Когда USDT будут отправлены, я сообщу.`);
+    await payoutDue(order);
   } else {
     await setStatus(order, S.rejected);
     if (ex?.chat_id) await ui.toChat(ex.chat_id, `⛔ Сотрудник сети отклонил ${ui.b(`заявку №${order.id}`)}.`);
@@ -561,3 +563,87 @@ export const accountWithNames = (id) =>
 
 export const ACC_STATUS = { active: '🟢 выдаётся', disabled: '⚪️ выключен', suspended: '🔴 приостановлен сетью' };
 export const accLabel = (a) => `${a.bank_name} ${formatPhone(a.phone10)}`;
+
+// ---------- выплаты USDT ----------
+
+/** Сумма USDT к выплате по курсу заявки, строкой «157.07». */
+export const usdtDue = (order) => ui.usdt(order.amount, order.rate);
+
+export const payoutOf = (orderId) => q.get('SELECT * FROM payouts WHERE order_id = :o', { ':o': orderId });
+
+/** Принятые заявки клиента, по которым USDT ещё не выплачены. */
+export const unpaidOrders = (clientId) =>
+  q.all(
+    `SELECT o.* FROM orders o LEFT JOIN payouts p ON p.order_id = o.id
+      WHERE o.status = :s AND p.id IS NULL ${clientId ? 'AND o.client_id = :c' : ''} ORDER BY o.id`,
+    clientId ? { ':s': S.accepted, ':c': clientId } : { ':s': S.accepted },
+  );
+
+export async function payoutText(order) {
+  const d = await orderDetails(order);
+  const uname = (await q.get('SELECT username FROM people WHERE tg_id = :t', { ':t': d.client.tg_id }))?.username;
+  return [
+    `💸 ${ui.b(`К выплате · заявка №${order.id}`)}`,
+    '',
+    `💰 Получено: ${ui.b(ui.rub(order.amount))} · курс ${ui.esc(order.rate)}`,
+    `🪙 К выплате: ${ui.b(`${usdtDue(order) ?? '—'} USDT`)}`,
+    `👤 Клиент: ${ui.esc(d.client.name)}${uname ? ` · @${ui.esc(uname)}` : ''} · ID ${ui.code(d.client.tg_id)}`,
+    `🏪 Обменник: ${ui.esc(d.exchangerName)}`,
+    '',
+    'Когда USDT отправлены клиенту, подтвердите выплату — клиенту придёт уведомление.',
+  ].join('\n');
+}
+
+export const payoutButtons = (order) =>
+  ui.kb([
+    [ui.btn(`✅ Выплачено ${usdtDue(order) ?? ''} USDT`, `po:${order.id}`)],
+    [ui.btn('✏️ Другая сумма или хеш', `i:po:${order.id}`)],
+    [ui.btn('🪪 Профиль клиента', `m:pfo:${order.id}`)],
+  ]);
+
+/** Заявка принята — сотруднику сети приходит карточка выплаты. */
+export async function payoutDue(order) {
+  const fresh = await byId('orders', order.id);
+  const text = await payoutText(fresh);
+  await ui.toAdmins(text, { reply_markup: payoutButtons(fresh) });
+}
+
+const USDT_RE = /^\d+([.,]\d{1,6})?$/;
+
+/**
+ * Сотрудник сети подтверждает выплату USDT по заявке.
+ * usdt — строка суммы (по умолчанию по курсу заявки), tx — хеш, если есть.
+ */
+export async function confirmPayout(order, actor, usdt = null, tx = null) {
+  if (!isAdmin(actor)) throw new UserError('Подтверждает выплату сотрудник сети.');
+  if (order.status !== S.accepted) throw new UserError('Заявка не принята: выплачивать по ней рано.');
+  if (await payoutOf(order.id)) throw new UserError('Выплата по этой заявке уже подтверждена.');
+  const amount = String(usdt ?? usdtDue(order) ?? '').replace(',', '.');
+  if (!USDT_RE.test(amount) || !(Number(amount) > 0)) throw new UserError('Сумма USDT указана неверно. Пример: 157.07');
+  const hash = tx ? String(tx).trim().slice(0, 120) : null;
+  try {
+    await insert('payouts', { order_id: order.id, client_id: order.client_id, usdt: amount, tx: hash, confirmed_by: actor, confirmed_at: now() });
+  } catch (e) {
+    throw new UserError('Выплата по этой заявке уже подтверждена.');
+  }
+  await audit(actor, 'payout_confirmed', 'order', order.id, { usdt: amount, tx: hash });
+  const client = await byId('clients', order.client_id);
+  const total = await usdtReceived(order.client_id);
+  await ui.toClient(client.tg_id, [
+    `💸 ${ui.b(`Выплата по заявке №${order.id}`)}`,
+    '',
+    `Отправлено: ${ui.b(`${amount} USDT`)}`,
+    hash ? `Хеш транзакции: ${ui.code(hash)}` : null,
+    '',
+    `Всего вы получили: ${ui.esc(total.toFixed(2))} USDT. Подробности — в профиле.`,
+  ].filter((x) => x !== null).join('\n'));
+  const ex = order.exchanger_id ? await byId('exchangers', order.exchanger_id) : null;
+  if (ex?.chat_id) await ui.toChat(ex.chat_id, `💸 Выплата по ${ui.b(`заявке №${order.id}`)} подтверждена: ${ui.esc(amount)} USDT.`);
+  return { usdt: amount, tx: hash };
+}
+
+/** Сколько USDT клиент получил всего (сумма подтверждённых выплат). */
+export async function usdtReceived(clientId) {
+  const rows = await q.all('SELECT usdt FROM payouts WHERE client_id = :c', { ':c': clientId });
+  return rows.reduce((x, r) => x + Number(r.usdt), 0);
+}

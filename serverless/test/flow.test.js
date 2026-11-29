@@ -441,6 +441,70 @@ test('сотрудник сети ищет пользователя и откл�
   assert.match(lastEdit().text, /доступ отключён/);
 });
 
+// ---------- выплаты USDT ----------
+
+async function accepted(amount = 100000) {
+  const o = await issued(amount);
+  await sv.handleReceipt(o, pdf(`f${o.id}`), new Uint8Array([o.id, 1, 2]));
+  await sv.teamConfirm(await order(o.id), 11, true);
+  return order(o.id);
+}
+
+test('принятая заявка → карточка выплаты у сети → клиент получает уведомление', async () => {
+  const o = await accepted(1550000); // 15 500 ₽ по курсу 95.50
+  const card = calls.filter((c) => c.chat_id === 1 && c.text?.includes('К выплате')).at(-1);
+  assert.match(card.text, /К выплате: <b>162\.30 USDT<\/b>/);
+  assert.equal(card.reply_markup.inline_keyboard[0][0].callback_data, `po:${o.id}`);
+  // не сотрудник сети подтвердить не может
+  await onCallback({ ...cbm(10, `po:${o.id}`, 10), message: { message_id: 5, chat: { id: 10 }, text: 'x' } });
+  assert.equal(await sv.payoutOf(o.id), null);
+  await onCallback({ ...cbm(1, `po:${o.id}`), message: { message_id: 5, chat: { id: 1 }, text: card.text } });
+  const p = await sv.payoutOf(o.id);
+  assert.equal(p.usdt, '162.30');
+  assert.equal(p.confirmed_by, 1);
+  const note = calls.filter((c) => c.chat_id === 500 && c.text?.includes('Выплата по заявке')).at(-1);
+  assert.match(note.text, /Отправлено: <b>162\.30 USDT<\/b>/);
+  assert.match(note.text, /Всего вы получили: 162\.30 USDT/);
+  assert.match(lastEdit().text, /Выплачено 162\.30 USDT/);
+  // повторно нельзя
+  await assert.rejects(() => sv.confirmPayout(o, 1), /уже подтверждена/);
+});
+
+test('выплата с другой суммой и хешем через ввод; профиль показывает USDT', async () => {
+  const o1 = await accepted(100000);
+  const o2 = await accepted(200000);
+  await onCallback(cbm(1, `m:pf:500`));
+  assert.match(lastEdit().text, /Получено USDT: <b>0\.00<\/b>/);
+  assert.match(lastEdit().text, /Ждёт выплаты: 2 заявки/);
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === `m:po:${o1.id}`));
+  await onCallback(cbm(1, `i:po:${o1.id}`));
+  await onMessage(msg(1, 'abc'));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('Сумма USDT указана неверно')).length);
+  await onMessage(msg(1, '10,5 0xdeadbeef'));
+  const p = await sv.payoutOf(o1.id);
+  assert.equal(p.usdt, '10.5');
+  assert.equal(p.tx, '0xdeadbeef');
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('<code>0xdeadbeef</code>')).length);
+  await onMessage(msg(500, '🪪 Профиль'));
+  const prof = calls.filter((c) => c.chat_id === 500 && c.text?.includes('Мой профиль')).at(-1);
+  assert.match(prof.text, /Обменяно: <b>3 000,00 ₽<\/b>/);
+  assert.match(prof.text, /Получено USDT: <b>10\.50<\/b>/);
+  assert.match(prof.text, /Ждёт выплаты: 1 заявка/);
+  assert.match(prof.text, new RegExp(`№${o1.id} .* · 💸 выплачено`));
+  assert.match(prof.text, new RegExp(`№${o2.id} .* · ждёт выплаты`));
+});
+
+test('выплата по непринятой заявке запрещена; фильтр «К выплате»', async () => {
+  const o = await issued();
+  await assert.rejects(() => sv.confirmPayout(o, 1), /рано/);
+  const a = await accepted();
+  await onCallback(cbm(1, 'm:ord:payout'));
+  assert.match(lastEdit().text, new RegExp(`№${a.id} `));
+  assert.doesNotMatch(lastEdit().text, new RegExp(`№${o.id} `));
+  await onCallback(cbm(1, 'm:home'));
+  assert.match(lastEdit().text, /Ждут выплаты USDT: <b>1<\/b>/);
+});
+
 test('отмена ввода', async () => {
   await onCallback(cbm(10, `i:rate:${w.ex1}`));
   await onCallback(cbm(10, 'x'));

@@ -165,3 +165,15 @@ export const pendingRoles = table('pending_roles', {
   usedBy: integer('used_by'),
   usedAt: integer('used_at'),
 }, (t) => ({ userIdx: index('idx_pending_roles_username').on(t.username) }));
+
+// Выплата USDT клиенту по принятой заявке. Подтверждает сотрудник сети
+// после того, как USDT отправлены; клиенту уходит уведомление.
+export const payouts = table('payouts', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  orderId: integer('order_id').notNull().unique(),
+  clientId: integer('client_id').notNull(),
+  usdt: text('usdt').notNull(), // строкой, «157.07»
+  tx: text('tx'), // хеш транзакции, если указан
+  confirmedBy: integer('confirmed_by').notNull(),
+  confirmedAt: integer('confirmed_at').notNull(),
+}, (t) => ({ clientIdx: index('idx_payouts_client').on(t.clientId) }));
