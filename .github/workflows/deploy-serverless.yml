@@ -1,0 +1,30 @@
+name: Deploy to Telegram Serverless
+
+on:
+  workflow_dispatch:
+
+concurrency: deploy-serverless
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: serverless
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm test
+      # .tgcloud/ — локальное состояние CLI, в репозитории его нет
+      - run: mkdir -p .tgcloud
+      - name: Sync, push code, apply schema
+        env:
+          TGCLOUD_TOKEN: ${{ secrets.TGCLOUD_TOKEN }}
+        run: |
+          npx tgcloud fetch
+          npx tgcloud push
+          npx tgcloud migrate --safe
+          npx tgcloud webhook
