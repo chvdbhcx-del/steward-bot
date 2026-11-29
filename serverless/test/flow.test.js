@@ -695,3 +695,13 @@ test('чек PDF без mime_type (по имени файла) принимае�
   assert.equal((await order(1)).status, S.receiptReceived);
   assert.ok(sent((c) => c.method === 'sendDocument' && c.chat_id === -1001).length);
 });
+
+test('профиль клиента у сети: имя — ссылка в Telegram, кнопка «Написать» по @username', async () => {
+  await db.run("INSERT INTO people (tg_id, name, username, seen_at) VALUES (500, 'Мария', NULL, 0)");
+  await onCallback(cbm(1, 'm:pf:500'));
+  assert.match(lastEdit().text, /<a href="tg:\/\/user\?id=500"><b>Мария<\/b><\/a>/);
+  assert.ok(!buttons(lastEdit()).some((x) => x.url));
+  await db.run("UPDATE people SET username = 'maria_k' WHERE tg_id = 500");
+  await onCallback(cbm(1, 'm:pf:500'));
+  assert.ok(buttons(lastEdit()).some((x) => x.url === 'https://t.me/maria_k' && x.text.includes('Написать')));
+});

@@ -448,7 +448,8 @@ export async function scrProfile(viewer, tgId) {
   const lines = [
     `🪪 ${b(self ? 'Мой профиль' : 'Профиль')}`,
     '',
-    `👤 ${b(name)}${person?.username ? ` · @${esc(person.username)}` : ''}`,
+    // Имя — ссылка на пользователя в Telegram (кликабельна, если позволяют его настройки приватности)
+    `👤 ${self ? b(name) : `<a href="tg://user?id=${Number(tgId)}">${b(name)}</a>`}${person?.username ? ` · @${esc(person.username)}` : ''}`,
     `🆔 Telegram ID: ${code(tgId)}`,
     person ? `🕒 Последняя активность: ${esc(ui.dateTime(person.seen_at))}` : null,
     '',
@@ -508,6 +509,8 @@ export async function scrProfile(viewer, tgId) {
     const canRm = !self && (admin || leadOf.some((x) => x.id === m.id));
     if (canRm) rows.push([btn(`✖ Убрать из «${short(m.ex_name, 18)}»`, `m:rmc:${m.id}`)]);
   }
+  // Кнопка-ссылка только по @username: ссылка tg://user в кнопке может не пройти из-за приватности
+  if (!self && person?.username) rows.push([ui.urlBtn('💬 Написать в Telegram', `https://t.me/${person.username}`)]);
   rows.push([btn('🔄 Обновить', `m:pf:${tgId}`)]);
   if (admin && !self) rows.push([btn('⬅️ К клиентам', 'm:cl'), ...home()]);
   else if (!self && leadOf.length) rows.push(back(`m:team:${leadOf[0].exchanger_id}`, '⬅️ К команде'));
