@@ -1,6 +1,6 @@
 // Маршрутизация входящих обновлений.
 import { api } from 'sdk';
-import { q, byId } from './store.js';
+import { q, byId, audit } from './store.js';
 import { S } from './status.js';
 import { isAdmin, MAX_PDF_BYTES } from './config.js';
 import { formatPhone, parseAmount, phone10 } from './normalize.js';
@@ -71,8 +71,22 @@ async function leadCommand(cmd, args, msg) {
   return null;
 }
 
-async function activeClient(tgId) {
-  return q.get('SELECT * FROM clients WHERE tg_id = :t AND active = 1', { ':t': tgId });
+/**
+ * Клиент — любой, кто пишет боту в личку и не имеет другой роли
+ * (не сотрудник сети и не участник команды обменника). Регистрируется
+ * автоматически при первом сообщении. Отключённый через /client_off
+ * автоматически не восстанавливается.
+ */
+async function resolveClient(from) {
+  const existing = await q.get('SELECT * FROM clients WHERE tg_id = :t', { ':t': from.id });
+  if (existing) return existing.active ? existing : null;
+  if (isAdmin(from.id)) return null;
+  if (await q.get('SELECT id FROM team_members WHERE tg_id = :t', { ':t': from.id })) return null;
+  const name = [from.first_name, from.last_name].filter(Boolean).join(' ') || (from.username ? '@' + from.username : String(from.id));
+  await q.run('INSERT INTO clients (tg_id, name, kind, active) VALUES (:t, :n, :k, 1) ON CONFLICT(tg_id) DO NOTHING', { ':t': from.id, ':n': name, ':k': 'own' });
+  const client = await q.get('SELECT * FROM clients WHERE tg_id = :t', { ':t': from.id });
+  await audit(from.id, 'client_auto_registered', 'client', client.id, { name, username: from.username || null });
+  return client;
 }
 
 export async function onMessage(msg) {
@@ -92,10 +106,12 @@ export async function onMessage(msg) {
     if (r) return ui.send(msg.chat.id, r.text);
   }
 
-  const client = await activeClient(msg.from.id);
+  const client = await resolveClient(msg.from);
   if (c?.cmd === 'start') {
-    return ui.send(msg.chat.id, client ? 'Напишите сумму в рублях, например: 15000'
-      : `Вас нет в списке клиентов. Передайте сотруднику ваш Telegram ID: ${msg.from.id}`);
+    if (client) return ui.send(msg.chat.id, 'Напишите сумму в рублях, например: 15000');
+    const isMember = await q.get('SELECT id FROM team_members WHERE tg_id = :t', { ':t': msg.from.id });
+    if (isMember) return ui.send(msg.chat.id, 'Вы в команде обменника. Счета: /accounts');
+    return ui.send(msg.chat.id, 'Доступ к боту закрыт. Обратитесь к сотруднику сети.');
   }
   if (!client) return;
 

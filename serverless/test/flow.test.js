@@ -145,7 +145,6 @@ test('сквозной сценарий через обработчики', asyn
   await admin('/payee_add 1 | ИП Иванов Иван Иванович | 770000000001');
   await admin('/member_add 1 10 lead');
   await admin('/member_add 1 11 support');
-  await admin('/client_add 500 | Клиент | own');
   await admin('/bind 1', { id: -1001, type: 'supergroup' });
   await onMessage(msg(10, '/account_add 1 +7 912 345-67-89, Сбер'));
   await onMessage(msg(77, '/account_add 1 +7 900 000-00-00, Сбер'));
@@ -166,6 +165,25 @@ test('сквозной сценарий через обработчики', asyn
 
   await onMessage(msg(1, '/orders'));
   assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('№1 1 000,00 ₽ — Принята')).length);
+});
+
+test('новый пользователь автоматически становится клиентом', async () => {
+  await onMessage({ message_id: 1, from: { id: 777, is_bot: false, first_name: 'Пётр' }, chat: { id: 777, type: 'private' }, text: '/start' });
+  const c = await db.get('SELECT * FROM clients WHERE tg_id = 777');
+  assert.equal(c.name, 'Пётр');
+  assert.equal(c.kind, 'own');
+  assert.ok(sent((x) => x.chat_id === 777 && x.text.includes('сумму')).length);
+  await onMessage(msg(777, '2000'));
+  assert.ok(await db.get("SELECT id FROM orders WHERE client_id = :c", { ':c': c.id }));
+});
+
+test('админ, участник команды и отключённый клиент не регистрируются', async () => {
+  await onMessage(msg(11, '/start'));
+  await onMessage(msg(1, 'привет'));
+  assert.equal(await db.get('SELECT * FROM clients WHERE tg_id IN (1, 11)'), null);
+  await db.run('UPDATE clients SET active = 0 WHERE tg_id = 500');
+  await onMessage(msg(500, '1000'));
+  assert.equal(await db.get('SELECT id FROM orders'), null);
 });
 
 async function freshWorldEmpty() {
