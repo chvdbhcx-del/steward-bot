@@ -387,6 +387,60 @@ test('роль по @username: права, формат, отмена, срок'
   assert.equal(await db.get('SELECT * FROM team_members WHERE tg_id = 950'), null);
 });
 
+// ---------- профиль ----------
+
+test('профиль клиента: кнопка, статистика, активная заявка', async () => {
+  const o = await issued();
+  await sv.handleReceipt(o, pdf('f'), fixture('ok_sber_1000.pdf'));
+  await sv.teamConfirm(await order(o.id), 11, true);
+  await issued(250000);
+  await onMessage(msg(500, '🪪 Профиль'));
+  const p = calls.filter((c) => c.chat_id === 500 && c.text?.includes('Мой профиль')).at(-1);
+  assert.match(p.text, /Заявок: 2, успешных: 1/);
+  assert.match(p.text, /Обменяно: <b>1 000,00 ₽<\/b>/);
+  assert.match(p.text, /Сейчас: <b>заявка №\d+<\/b> · реквизиты выданы/);
+  assert.ok(!buttons(p).some((x) => x.callback_data.startsWith('a:')));
+  // приветствие клиента приносит кнопку профиля
+  await onMessage(msg(500, '/start'));
+  assert.ok(calls.some((c) => c.chat_id === 500 && c.reply_markup?.keyboard?.[0]?.[0]?.text === '🪪 Профиль'));
+});
+
+test('клиент не видит чужой профиль', async () => {
+  await onCallback(cbm(500, 'm:pf:11'));
+  assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.'));
+});
+
+test('профиль саппорта: роль и работа', async () => {
+  const o = await issued();
+  await sv.handleReceipt(o, pdf('f'), fixture('ok_sber_1000.pdf'));
+  await sv.teamConfirm(await order(o.id), 11, true);
+  await onMessage(msg(11, '/profile'));
+  const p = calls.filter((c) => c.chat_id === 11 && c.text?.includes('Мой профиль')).at(-1);
+  assert.match(p.text, /саппорт · Alpha/);
+  assert.match(p.text, /Взял заявок: 1/);
+  assert.match(p.text, /Проверил чеков: 1/);
+  // руководитель открывает профиль своего саппорта и может убрать его
+  await onCallback(cbm(10, 'm:pf:11'));
+  assert.ok(buttons(lastEdit()).some((x) => x.text.includes('Убрать из «Alpha»')));
+  // саппорт другого обменника — нет
+  await onCallback(cbm(10, 'm:pf:21'));
+  assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.'));
+});
+
+test('сотрудник сети ищет пользователя и отключает клиента из профиля', async () => {
+  await onMessage({ message_id: 1, from: { id: 500, is_bot: false, first_name: 'Мария', username: 'maria_k' }, chat: { id: 500, type: 'private' }, text: 'привет' });
+  await onCallback(cbm(1, 'i:find'));
+  await onMessage(msg(1, '@nobody_here'));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('Не нашёл')).length);
+  await onMessage(msg(1, '@Maria_K'));
+  const p = calls.filter((c) => c.chat_id === 1 && c.text?.includes('Профиль')).at(-1);
+  assert.match(p.text, /@maria_k/);
+  assert.match(p.text, /🟢 клиент/);
+  await onCallback(cbm(1, 'a:clt:500'));
+  assert.equal((await client()).active, 0);
+  assert.match(lastEdit().text, /доступ отключён/);
+});
+
 test('отмена ввода', async () => {
   await onCallback(cbm(10, `i:rate:${w.ex1}`));
   await onCallback(cbm(10, 'x'));

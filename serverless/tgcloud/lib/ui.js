@@ -185,4 +185,12 @@ export const answer = (cb, text, alert = false) =>
 export const dropButtons = (msg) =>
   safe(() => api.editMessageReplyMarkup({ chat_id: msg.chat.id, message_id: msg.message_id, reply_markup: kb([]) }));
 
+/** «29.11.2026 20:53 МСК» */
+export const dateTime = (unix) => {
+  if (!unix) return '—';
+  const m = new Date(unix * 1000 + 3 * 3600 * 1000);
+  const p2 = (n) => String(n).padStart(2, '0');
+  return `${p2(m.getUTCDate())}.${p2(m.getUTCMonth() + 1)}.${m.getUTCFullYear()} ${p2(m.getUTCHours())}:${p2(m.getUTCMinutes())} МСК`;
+};
+
 export { hhmm };

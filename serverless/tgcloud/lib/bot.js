@@ -137,6 +137,7 @@ export async function onMessage(msg) {
 
   const staff = await menu.isStaff(me);
   if (staff) {
+    if (msg.text === menu.PROFILE_BUTTON || c?.cmd === 'profile') return menu.sendProfile(msg.chat.id, me);
     if (msg.text === menu.MENU_BUTTON || c?.cmd === 'menu' || c?.cmd === 'start') {
       if (c?.cmd === 'start') return staffWelcome(msg.chat.id, me, isAdmin(me) ? `🛠 ${ui.b('Панель сотрудника сети')}\nНастраивать всё можно кнопками. Текстовые команды: /help\n\n` : '');
       return menu.sendHome(msg.chat.id, me);
@@ -156,10 +157,11 @@ export async function onMessage(msg) {
 
   const client = await resolveClient(msg.from);
   if (c?.cmd === 'start') {
-    if (client) return ui.html(msg.chat.id, CLIENT_HELLO);
+    if (client) return ui.html(msg.chat.id, CLIENT_HELLO, { reply_markup: menu.clientKeyboard });
     return ui.html(msg.chat.id, 'Доступ к боту закрыт. Обратитесь к сотруднику сети.');
   }
   if (!client) return;
+  if (msg.text === menu.PROFILE_BUTTON || c?.cmd === 'profile') return menu.sendProfile(msg.chat.id, me);
 
   const file = receiptFile(msg);
   if (file) {

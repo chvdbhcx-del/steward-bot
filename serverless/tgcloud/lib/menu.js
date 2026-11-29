@@ -56,6 +56,7 @@ async function scrHome(user) {
       markup: kb([
         [btn('🏪 Обменники', 'm:exs'), btn('📋 Заявки', 'm:ord:today')],
         [btn('🏦 Банки', 'm:banks'), btn('👤 Клиенты', 'm:cl')],
+        [btn('🔎 Найти пользователя', 'i:find'), btn('🪪 Мой профиль', `m:pf:${user}`)],
         [btn('🔄 Обновить', 'm:home')],
       ]),
     };
@@ -65,7 +66,7 @@ async function scrHome(user) {
   if (exs.length > 1) {
     return {
       text: `🏪 ${b('Ваши обменники')}\n\nВыберите обменник:`,
-      markup: kb(exs.map((e) => [btn(`${e.active ? '🟢' : '⚪️'} ${e.name} · ${ROLE_ICON[e.my_role]}`, `m:ex:${e.id}`)])),
+      markup: kb([...exs.map((e) => [btn(`${e.active ? '🟢' : '⚪️'} ${e.name} · ${ROLE_ICON[e.my_role]}`, `m:ex:${e.id}`)]), [btn('🪪 Мой профиль', `m:pf:${user}`)]]),
     };
   }
   return null;
@@ -116,7 +117,7 @@ async function scrExchanger(user, exId) {
     rows.push(back('m:exs', '⬅️ К обменникам'));
   } else {
     const n = (await sv.memberExchangers(user)).length;
-    rows.push(n > 1 ? back('m:home', '⬅️ К обменникам') : [btn('🔄 Обновить', `m:ex:${ex.id}`)]);
+    rows.push(n > 1 ? back('m:home', '⬅️ К обменникам') : [btn('🪪 Мой профиль', `m:pf:${user}`), btn('🔄 Обновить', `m:ex:${ex.id}`)]);
   }
   return { text, markup: kb(rows) };
 }
@@ -164,7 +165,8 @@ async function scrTeam(user, exId) {
     lines.push(`${ROLE_ICON[p.role]} @${esc(p.username)} — ${sv.ROLE[p.role]}`);
     if (admin || (manage && p.role === 'support')) rm.push(btn(`✖ @${short(p.username, 17)}`, `a:pdel:${p.id}`));
   }
-  const rows = rows2(rm);
+  const rows = manage ? rows2(await Promise.all(team.filter((m) => m.tg_id !== user).map(async (m) => btn(`🪪 ${short(await sv.personName(m.tg_id), 18)}`, `m:pf:${m.tg_id}`)))) : [];
+  rows.push(...rows2(rm));
   if (manage) rows.push([btn('➕ Саппорт по @username', `i:mbr:${ex.id}`), btn('🔗 Ссылкой', `a:inv:${ex.id}:s`)]);
   if (admin) rows.push([btn('➕ Руководитель по @username', `i:mbrl:${ex.id}`), btn('🔗 Ссылкой', `a:inv:${ex.id}:l`)]);
   rows.push(back(`m:ex:${ex.id}`));
@@ -356,9 +358,105 @@ async function scrClients(user) {
       '',
       'Последние:',
       ...last.map((c) => `${c.active ? '🟢' : '⛔'} ${esc(c.name)} · ID ${code(c.tg_id)}`),
+      '',
+      'Нажмите на клиента, чтобы открыть профиль.',
     ].join('\n'),
-    markup: kb([[btn('⛔ Отключить по ID', 'i:cloff'), btn('✅ Включить по ID', 'i:clon')], home()]),
+    markup: kb([
+      ...rows2(last.map((c) => btn(`${c.active ? '🟢' : '⛔'} ${short(c.name, 18)}`, `m:pf:${c.tg_id}`))),
+      [btn('🔎 Найти по @username или ID', 'i:find')],
+      home(),
+    ]),
   };
+}
+
+// ---------- профиль ----------
+
+const ORDER_SHORT = (o) => `${STATUS_ICON[o.status] || '•'} №${o.id} · ${esc(formatAmount(o.amount))} ₽ · ${esc(o.status)} · ${esc(ui.dateTime(o.created_at).slice(0, 10))}`;
+
+/** Профиль пользователя. Свой видит каждый, чужой — сотрудник сети и руководитель своего саппорта. */
+export async function scrProfile(viewer, tgId) {
+  const admin = isAdmin(viewer);
+  const self = viewer === tgId;
+  const memberships = await q.all('SELECT m.*, e.name AS ex_name FROM team_members m JOIN exchangers e ON e.id = m.exchanger_id WHERE m.tg_id = :t ORDER BY e.priority, e.id', { ':t': tgId });
+  let leadOf = [];
+  if (!admin && !self) {
+    leadOf = memberships.filter((m) => m.role === 'support');
+    const mine = [];
+    for (const m of leadOf) if ((await sv.memberRole(m.exchanger_id, viewer)) === 'lead') mine.push(m);
+    leadOf = mine;
+    need(leadOf.length);
+  }
+  const person = await q.get('SELECT * FROM people WHERE tg_id = :t', { ':t': tgId });
+  const client = await q.get('SELECT * FROM clients WHERE tg_id = :t', { ':t': tgId });
+  need(person || client || memberships.length || isAdmin(tgId), 'Пользователь не найден.');
+  const name = person?.name || client?.name || `ID ${tgId}`;
+  const lines = [
+    `🪪 ${b(self ? 'Мой профиль' : 'Профиль')}`,
+    '',
+    `👤 ${b(name)}${person?.username ? ` · @${esc(person.username)}` : ''}`,
+    `🆔 Telegram ID: ${code(tgId)}`,
+    person ? `🕒 Последняя активность: ${esc(ui.dateTime(person.seen_at))}` : null,
+    '',
+  ];
+  const roles = [];
+  if (isAdmin(tgId)) roles.push('🛠 сотрудник сети');
+  for (const m of memberships) roles.push(`${ROLE_ICON[m.role]} ${sv.ROLE[m.role]} · ${esc(m.ex_name)}`);
+  if (client && !memberships.length && !isAdmin(tgId)) roles.push(client.active ? '🟢 клиент' : '⛔ клиент, доступ отключён');
+  if (roles.length <= 1) lines.push(`${b('Роль')}: ${roles[0] ?? 'нет'}`);
+  else lines.push(`${b('Роли')}:`, ...roles.map((r) => `  ${r}`));
+
+  if (memberships.length) {
+    const st = await q.get(
+      `SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN status = :acc THEN 1 END), 0) AS ok,
+              COALESCE(SUM(CASE WHEN status = :acc THEN amount END), 0) AS sum,
+              COALESCE(SUM(CASE WHEN created_at >= :t THEN 1 END), 0) AS today
+         FROM orders WHERE support_tg_id = :u`,
+      { ':u': tgId, ':acc': S.accepted, ':t': todayStart() },
+    );
+    const conf = await q.get("SELECT COUNT(*) AS n FROM receipts WHERE decided_by = :u AND decision IN ('team_received', 'team_not_received')", { ':u': tgId });
+    lines.push('', b('Работа в команде'),
+      `📥 Взял заявок: ${st.n} (сегодня ${st.today})`,
+      `✅ Из них принято: ${st.ok} на ${esc(ui.rub(st.sum))}`,
+      `🧾 Проверил чеков: ${conf.n}`);
+  }
+  if (client) {
+    const st = await q.get(
+      `SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN status = :acc THEN 1 END), 0) AS ok,
+              COALESCE(SUM(CASE WHEN status = :acc THEN amount END), 0) AS sum, MIN(created_at) AS first
+         FROM orders WHERE client_id = :c`,
+      { ':c': client.id, ':acc': S.accepted },
+    );
+    const active = await q.get('SELECT * FROM orders WHERE client_id = :c AND status IN (:a, :b, :r, :v) ORDER BY id DESC', { ':c': client.id, ':a': S.awaiting, ':b': S.issued, ':r': S.receiptReceived, ':v': S.adminReview });
+    const last = await q.all('SELECT * FROM orders WHERE client_id = :c ORDER BY id DESC LIMIT 5', { ':c': client.id });
+    lines.push('', b('Обмены'),
+      `📋 Заявок: ${st.n}, успешных: ${st.ok}`,
+      `💰 Обменяно: ${b(ui.rub(st.sum))}`,
+      st.first ? `📅 Первая заявка: ${esc(ui.dateTime(st.first).slice(0, 10))}` : null,
+      active ? `⏳ Сейчас: ${b(`заявка №${active.id}`)} · ${esc(active.status.toLowerCase())}` : null);
+    if (last.length) lines.push('', b('Последние заявки'), ...last.map(ORDER_SHORT));
+  }
+
+  const rows = [];
+  if (admin && client && !memberships.length) rows.push([btn(client.active ? '⛔ Отключить клиента' : '✅ Включить клиента', `a:clt:${tgId}`)]);
+  for (const m of memberships) {
+    const canRm = !self && (admin || (m.role === 'support' && leadOf.some((x) => x.id === m.id)));
+    if (canRm) rows.push([btn(`✖ Убрать из «${short(m.ex_name, 18)}»`, `m:rmc:${m.id}`)]);
+  }
+  rows.push([btn('🔄 Обновить', `m:pf:${tgId}`)]);
+  if (admin && !self) rows.push([btn('⬅️ К клиентам', 'm:cl'), ...home()]);
+  else if (!self && leadOf.length) rows.push(back(`m:team:${leadOf[0].exchanger_id}`, '⬅️ К команде'));
+  else if (memberships.length || admin) rows.push(home());
+  return { text: lines.filter((x) => x !== null).join('\n'), markup: kb(rows) };
+}
+
+/** Найти Telegram ID по «123456» или «@username». */
+async function findUser(raw) {
+  const t = String(raw).trim();
+  if (/^\d{1,15}$/.test(t)) return Number(t);
+  const u = sv.normUsername(t);
+  if (!u) return null;
+  const p = await q.get('SELECT tg_id FROM people WHERE LOWER(username) = :u ORDER BY seen_at DESC', { ':u': u });
+  return p?.tg_id ?? null;
 }
 
 // ---------- ввод текста ----------
@@ -374,6 +472,7 @@ const PROMPTS = {
   accedit: 'Пришлите новый номер телефона для СБП. Например: +7 912 345-67-89',
   banknew: 'Пришлите название банка. Синонимы можно добавить через «|», например:\nСбербанк | Сбер, СберБанк Онлайн',
   banksyn: 'Пришлите синонимы через запятую, например: Сбер, СберБанк Онлайн',
+  find: 'Пришлите @username или Telegram ID пользователя.',
   mbr: 'Пришлите @username саппорта (или его Telegram ID).',
   mbrl: 'Пришлите @username руководителя (или его Telegram ID).',
   cloff: 'Пришлите Telegram ID клиента, которого нужно отключить.',
@@ -384,7 +483,7 @@ async function startInput(cb, kind, data) {
   const user = cb.from.id;
   // Проверка прав до запроса ввода
   if (['rate', 'mbr'].includes(kind)) need(await sv.canManage(user, data.ex));
-  if (['prio', 'exnew', 'payee', 'banknew', 'banksyn', 'cloff', 'clon', 'mbrl'].includes(kind)) need(isAdmin(user));
+  if (['prio', 'exnew', 'payee', 'banknew', 'banksyn', 'cloff', 'clon', 'mbrl', 'find'].includes(kind)) need(isAdmin(user));
   if (kind === 'accadd') { const p = await byId('payees', data.payee); need(p && (await sv.canManage(user, p.exchanger_id))); }
   if (kind === 'accedit') { const a = await sv.accountWithNames(data.acc); need(a && (await sv.canManage(user, a.exchanger_id))); }
   await saveDialog(user, kind, data, cb.message.message_id);
@@ -494,6 +593,12 @@ export async function handleInput(msg) {
         await clearDialog(user);
         return show(chat, null, await scrBanks(user)).then(() => true);
       }
+      case 'find': {
+        const id = await findUser(text);
+        if (!id) return retry(chat, d, 'Не нашёл. По @username находятся только те, кто уже писал боту.');
+        await clearDialog(user);
+        return show(chat, null, await scrProfile(user, id)).then(() => true);
+      }
       case 'mbr':
       case 'mbrl': {
         const r = await sv.grantRole(data.ex, text, d.kind === 'mbrl' ? 'lead' : 'support', user);
@@ -572,6 +677,14 @@ async function action(cb, name, x, y) {
       if (ex?.chat_id) await ui.toChat(ex.chat_id, `👋 ${b(await sv.personName(m.tg_id))} больше не в команде.`);
       return scrTeam(user, m.exchanger_id);
     }
+    case 'clt': {
+      need(isAdmin(user));
+      const c = await q.get('SELECT * FROM clients WHERE tg_id = :t', { ':t': x });
+      need(c, 'Клиент не найден.');
+      await q.run('UPDATE clients SET active = :a WHERE id = :id', { ':a': c.active ? 0 : 1, ':id': c.id });
+      await audit(user, c.active ? 'client_off' : 'client_on', 'client', c.id);
+      return scrProfile(user, x);
+    }
     case 'pdel': {
       const p = await byId('pending_roles', x);
       need(p && !p.used_by, 'Уже неактуально.');
@@ -616,6 +729,7 @@ async function screen(user, name, x) {
     case 'banks': return scrBanks(user);
     case 'ord': return scrOrders(user, x);
     case 'cl': return scrClients(user);
+    case 'pf': return scrProfile(user, Number(x));
     default: return null;
   }
 }
@@ -668,4 +782,12 @@ export async function isStaff(user) {
 
 /** Постоянная кнопка «Меню» внизу экрана для сотрудников. */
 export const MENU_BUTTON = '☰ Меню';
-export const menuKeyboard = { keyboard: [[{ text: MENU_BUTTON }]], resize_keyboard: true, is_persistent: true };
+export const PROFILE_BUTTON = '🪪 Профиль';
+export const menuKeyboard = { keyboard: [[{ text: MENU_BUTTON }, { text: PROFILE_BUTTON }]], resize_keyboard: true, is_persistent: true };
+export const clientKeyboard = { keyboard: [[{ text: PROFILE_BUTTON }]], resize_keyboard: true, is_persistent: true };
+
+/** Прислать профиль новым сообщением. */
+export async function sendProfile(chatId, user) {
+  const scr = await scrProfile(user, user);
+  await ui.html(chatId, scr.text, { reply_markup: scr.markup });
+}
