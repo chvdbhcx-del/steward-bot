@@ -2,7 +2,7 @@ import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { freshWorld, calls, files, fixture, db, sent } from './helpers.js';
 import * as sv from '../tgcloud/lib/services.js';
-import { onMessage, onCallback } from '../tgcloud/lib/bot.js';
+import { onMessage, onCallback, onMyChatMember } from '../tgcloud/lib/bot.js';
 import { S } from '../tgcloud/lib/status.js';
 import { ADMIN_IDS, OFFER_TIMEOUT_SEC } from '../tgcloud/lib/config.js';
 
@@ -151,14 +151,14 @@ test('правка реквизитов не меняет уже выданну�
   assert.match(sent((c) => c.method === 'sendDocument' && c.chat_id === -1001)[0].caption, /912 345-67-89/);
 });
 
-test('руководитель правит счета, саппорт — нет', async () => {
+test('любой сотрудник команды правит счета своей команды, чужой — нет', async () => {
   const payee = await db.get('SELECT * FROM payees WHERE id = :p', { ':p': w.p1 });
-  const id = await sv.addAccount(payee, '9998887766', { id: w.tbank, name: 'Т-Банк' }, 10);
+  const id = await sv.addAccount(payee, '9998887766', { id: w.tbank, name: 'Т-Банк' }, 11);
   const acc = await db.get('SELECT * FROM accounts WHERE id = :a', { ':a': id });
   await sv.editAccount(acc, '9998887700', { id: w.tbank }, 10);
-  await sv.setAccountEnabled(acc, false, 10);
+  await sv.setAccountEnabled(acc, false, 11);
   assert.equal((await db.get('SELECT status FROM accounts WHERE id = :a', { ':a': id })).status, 'disabled');
-  await assert.rejects(() => sv.addAccount(payee, '9998887766', { id: w.tbank }, 11), sv.UserError);
+  await assert.rejects(() => sv.addAccount(payee, '9998887766', { id: w.tbank }, 21), sv.UserError);
   await assert.rejects(() => sv.editAccount(acc, '9998887766', { id: w.tbank }, 21), sv.UserError);
 });
 
@@ -228,17 +228,14 @@ const press = async (from, text) => {
   await onCallback(cbm(from, bt.callback_data));
 };
 
-test('руководитель приглашает саппорта ссылкой', async () => {
-  await onCallback(cbm(10, `a:inv:${w.ex1}:s`));
+test('сотрудник команды приглашает коллегу ссылкой', async () => {
+  await onCallback(cbm(11, `a:inv:${w.ex1}`));
   const inv = await db.get('SELECT * FROM invites');
-  assert.equal(inv.role, 'support');
+  assert.equal(inv.role, 'member');
   assert.match(lastEdit().text, new RegExp(`/join ${inv.code}`));
-  // руководителя может пригласить только сотрудник сети
-  await onCallback(cbm(10, `a:inv:${w.ex1}:l`));
-  assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text.includes('сотрудник сети')));
   // клиент 500 принимает приглашение: перестаёт быть клиентом
   await onMessage({ message_id: 1, from: { id: 500, is_bot: false, first_name: 'Аня' }, chat: { id: 500, type: 'private' }, text: `/start inv_${inv.code}` });
-  assert.equal((await db.get('SELECT role FROM team_members WHERE tg_id = 500')).role, 'support');
+  assert.equal((await db.get('SELECT role FROM team_members WHERE tg_id = 500')).role, 'member');
   assert.equal((await db.get('SELECT active FROM clients WHERE tg_id = 500')).active, 0);
   assert.ok(sent((c) => c.chat_id === -1001 && c.text?.includes('Аня')).length);
   // повторно ссылка не работает
@@ -253,13 +250,15 @@ test('просроченное приглашение', async () => {
   await assert.rejects(() => sv.acceptInvite(code, { id: 700, first_name: 'X' }), /Срок/);
 });
 
-test('саппорт не может приглашать и удалять', async () => {
-  await assert.rejects(() => sv.createInvite(w.ex1, 'support', 11), sv.UserError);
-  const lead = await db.get('SELECT * FROM team_members WHERE tg_id = 10');
-  await assert.rejects(() => sv.removeMember(lead, 11), sv.UserError);
+test('чужой обменник и удаление себя запрещены', async () => {
+  await assert.rejects(() => sv.createInvite(w.ex1, 'member', 21), sv.UserError);
+  await assert.rejects(() => sv.grantRole(w.ex1, '@someone', 'member', 21), sv.UserError);
+  const me = await db.get('SELECT * FROM team_members WHERE tg_id = 11');
+  await assert.rejects(() => sv.removeMember(me, 11), /Себя/);
+  await assert.rejects(() => sv.removeMember(me, 21), sv.UserError);
 });
 
-test('руководитель удаляет саппорта через меню', async () => {
+test('сотрудник команды удаляет коллегу через меню', async () => {
   const m = await db.get('SELECT * FROM team_members WHERE tg_id = 11');
   await onCallback(cbm(10, `m:team:${w.ex1}`));
   assert.match(lastEdit().text, /Команда «Alpha»/);
@@ -302,25 +301,25 @@ test('меню сотрудника сети: обменник, курс, пол
   assert.equal((await db.get('SELECT status FROM accounts WHERE id = :a', { ':a': acc.id })).status, 'suspended');
 });
 
-test('руководитель меняет курс, саппорт — нет', async () => {
-  await onCallback(cbm(10, `i:rate:${w.ex1}`));
-  await onMessage(msg(10, 'сто'));
-  assert.ok(sent((c) => c.chat_id === 10 && c.text?.includes('Не похоже на курс')).length);
-  await onMessage(msg(10, '99,9'));
+test('сотрудник команды меняет курс, чужой — нет', async () => {
+  await onCallback(cbm(11, `i:rate:${w.ex1}`));
+  await onMessage(msg(11, 'сто'));
+  assert.ok(sent((c) => c.chat_id === 11 && c.text?.includes('Не похоже на курс')).length);
+  await onMessage(msg(11, '99,9'));
   assert.equal((await db.get('SELECT rate FROM exchangers WHERE id = :e', { ':e': w.ex1 })).rate, '99.9');
   assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('99.9')).length); // сеть уведомлена
-  await onCallback(cbm(11, `i:rate:${w.ex1}`));
+  await onCallback(cbm(21, `i:rate:${w.ex1}`));
   assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.'));
-  assert.equal(await db.get('SELECT * FROM dialogs WHERE tg_id = 11'), null);
+  assert.equal(await db.get('SELECT * FROM dialogs WHERE tg_id = 21'), null);
 });
 
-test('саппорт видит счета без кнопок управления', async () => {
+test('сотрудник другой команды не видит чужие счета', async () => {
   await onCallback(cbm(11, `m:accs:${w.ex1}`));
-  const e = lastEdit();
-  assert.match(e.text, /ИП Иванов Иван Иванович/);
-  assert.ok(!buttons(e).some((x) => x.callback_data.startsWith('m:ac:') || x.callback_data.startsWith('i:')));
-  await onCallback(cbm(11, `m:ac:${w.a1}`));
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data.startsWith('m:ac:')));
+  await onCallback(cbm(21, `m:accs:${w.ex1}`));
   assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.'));
+  await onCallback(cbm(21, `m:ac:${w.a1}`));
+  assert.ok(calls.filter((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.').length >= 2);
 });
 
 test('экраны заявок, банков и клиентов открываются', async () => {
@@ -342,20 +341,20 @@ test('экраны заявок, банков и клиентов открыва
 const pmu = (id, text, username) => ({ message_id: 1, from: { id, is_bot: false, first_name: 'Дима', username }, chat: { id, type: 'private' }, text });
 
 test('роль по @username: человек ещё не писал боту — включится при первом сообщении', async () => {
-  await onCallback(cbm(10, `i:mbr:${w.ex1}`));
-  await onMessage(msg(10, '@Dima_Support'));
+  await onCallback(cbm(11, `i:mbr:${w.ex1}`));
+  await onMessage(msg(11, '@Dima_Support'));
   const p = await db.get('SELECT * FROM pending_roles');
   assert.equal(p.username, 'dima_support');
-  assert.equal(p.role, 'support');
-  assert.ok(sent((c) => c.chat_id === 10 && c.text?.includes('ещё не писал боту')).length);
-  await onCallback(cbm(10, `m:team:${w.ex1}`));
+  assert.equal(p.role, 'member');
+  assert.ok(sent((c) => c.chat_id === 11 && c.text?.includes('ещё не писал боту')).length);
+  await onCallback(cbm(11, `m:team:${w.ex1}`));
   assert.match(lastEdit().text, /Ждут первого сообщения боту[\s\S]*@dima_support/);
   // человек с другим username не получает роль
   await onMessage(pmu(801, 'привет', 'someone_else'));
   assert.equal(await db.get('SELECT * FROM team_members WHERE tg_id = 801'), null);
   // нужный человек пишет боту
   await onMessage(pmu(800, '/start', 'dima_SUPPORT'));
-  assert.equal((await db.get('SELECT role FROM team_members WHERE tg_id = 800')).role, 'support');
+  assert.equal((await db.get('SELECT role FROM team_members WHERE tg_id = 800')).role, 'member');
   assert.equal(await db.get('SELECT * FROM clients WHERE tg_id = 800'), null);
   assert.ok(sent((c) => c.chat_id === 800 && c.text?.includes('Вы в команде «Alpha»')).length);
   assert.ok(sent((c) => c.chat_id === -1001 && c.text?.includes('теперь в команде')).length);
@@ -365,16 +364,15 @@ test('роль по @username: человек ещё не писал боту �
 test('роль по @username: человек уже писал боту — роль сразу', async () => {
   await onMessage(pmu(900, 'привет', 'known_user'));
   assert.ok(await db.get('SELECT id FROM clients WHERE tg_id = 900'));
-  await onMessage(msg(1, `/member_add ${w.ex1} @known_user lead`));
+  await onMessage(msg(1, `/member_add ${w.ex1} @known_user`));
   assert.ok(sent((c) => c.chat_id === 1 && c.text === 'Готово.').length);
-  assert.equal((await db.get('SELECT role FROM team_members WHERE tg_id = 900')).role, 'lead');
+  assert.equal((await db.get('SELECT role FROM team_members WHERE tg_id = 900')).role, 'member');
   assert.equal((await db.get('SELECT active FROM clients WHERE tg_id = 900')).active, 0);
   assert.equal(await db.get('SELECT * FROM pending_roles'), null);
 });
 
 test('роль по @username: права, формат, отмена, срок', async () => {
-  await assert.rejects(() => sv.grantRole(w.ex1, '@new_lead', 'lead', 10), /сотрудник сети/);
-  await assert.rejects(() => sv.grantRole(w.ex1, '@new_one', 'support', 11), sv.UserError);
+  await assert.rejects(() => sv.grantRole(w.ex1, '@new_one', 'member', 21), sv.UserError);
   await assert.rejects(() => sv.grantRole(w.ex1, 'не username', 'support', 10), /@username/);
   await sv.grantRole(w.ex1, 't.me/later_guy', 'support', 10);
   const p = await db.get('SELECT * FROM pending_roles');
@@ -410,19 +408,19 @@ test('клиент не видит чужой профиль', async () => {
   assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.'));
 });
 
-test('профиль саппорта: роль и работа', async () => {
+test('профиль сотрудника команды: роль и работа', async () => {
   const o = await issued();
   await sv.handleReceipt(o, pdf('f'), fixture('ok_sber_1000.pdf'));
   await sv.teamConfirm(await order(o.id), 11, true);
   await onMessage(msg(11, '/profile'));
   const p = calls.filter((c) => c.chat_id === 11 && c.text?.includes('Мой профиль')).at(-1);
-  assert.match(p.text, /саппорт · Alpha/);
+  assert.match(p.text, /сотрудник команды · Alpha/);
   assert.match(p.text, /Взял заявок: 1/);
   assert.match(p.text, /Проверил чеков: 1/);
-  // руководитель открывает профиль своего саппорта и может убрать его
+  // коллега открывает профиль и может убрать из команды
   await onCallback(cbm(10, 'm:pf:11'));
   assert.ok(buttons(lastEdit()).some((x) => x.text.includes('Убрать из «Alpha»')));
-  // саппорт другого обменника — нет
+  // сотрудник другого обменника — нет
   await onCallback(cbm(10, 'm:pf:21'));
   assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.'));
 });
@@ -503,6 +501,33 @@ test('выплата по непринятой заявке запрещена; 
   assert.doesNotMatch(lastEdit().text, new RegExp(`№${o.id} `));
   await onCallback(cbm(1, 'm:home'));
   assert.match(lastEdit().text, /Ждут выплаты USDT: <b>1<\/b>/);
+});
+
+// ---------- бот только в чатах команд ----------
+
+const added = (chatId, from, status = 'member') => ({ chat: { id: chatId, type: 'supergroup', title: 'Левый чат' }, from: { id: from, first_name: 'X' }, new_chat_member: { status } });
+
+test('посторонний добавил бота в чат — бот выходит и сообщает сети', async () => {
+  await onMyChatMember(added(-2000, 777));
+  assert.ok(calls.some((c) => c.method === 'leaveChat' && c.chat_id === -2000));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('посторонний чат')).length);
+});
+
+test('сотрудник сети добавил бота — бот ждёт привязку; привязанный чат не трогает', async () => {
+  await onMyChatMember(added(-2001, 1));
+  assert.ok(!calls.some((c) => c.method === 'leaveChat'));
+  assert.ok(sent((c) => c.chat_id === -2001 && c.text?.includes('/bind')).length);
+  await onMessage(msg(1, '/start bind_' + w.ex2, { id: -2001, type: 'supergroup' }));
+  assert.equal((await db.get('SELECT chat_id FROM exchangers WHERE id = :e', { ':e': w.ex2 })).chat_id, -2001);
+  await onMyChatMember(added(-1001, 777, 'administrator'));
+  assert.ok(!calls.some((c) => c.method === 'leaveChat'));
+});
+
+test('сообщение в непривязанном чате — бот выходит', async () => {
+  await onMessage(msg(11, 'привет', { id: -2002, type: 'group', title: 'Старый чат' }));
+  assert.ok(calls.some((c) => c.method === 'leaveChat' && c.chat_id === -2002));
+  await onMessage(msg(11, 'привет', { id: -1001, type: 'supergroup' }));
+  assert.ok(!calls.some((c) => c.method === 'leaveChat' && c.chat_id === -1001));
 });
 
 test('отмена ввода', async () => {

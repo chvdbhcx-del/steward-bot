@@ -1,10 +1,10 @@
-// Любое обновление — повод проверить таймеры (фоновых задач на платформе нет).
-import { onAnyUpdate } from '../lib/bot.js';
+// Бота добавили в чат или удалили. В посторонних чатах бот не остаётся.
+import { onMyChatMember } from '../lib/bot.js';
 
-export default async function () {
+export default async function (update) {
   try {
-    await onAnyUpdate();
+    await onMyChatMember(update);
   } catch (e) {
-    console.error('tick failed', e);
+    console.error('my_chat_member handler failed', e);
   }
 }

@@ -21,7 +21,7 @@ const rows2 = (buttons) => {
 const short = (s, n = 22) => (String(s).length > n ? String(s).slice(0, n - 1) + '…' : String(s));
 const rateOk = (s) => /^\d+([.,]\d+)?$/.test(s || '') && Number(s.replace(',', '.')) > 0;
 const todayStart = () => Math.floor(Date.now() / 86400000) * 86400;
-const ROLE_ICON = { lead: '👑', support: '🎧' };
+const ROLE_ICON = { member: '👤', lead: '👤', support: '👤' };
 
 let cachedUsername = BOT_USERNAME || null;
 async function botUsername() {
@@ -69,7 +69,7 @@ async function scrHome(user) {
   if (exs.length > 1) {
     return {
       text: `🏪 ${b('Ваши обменники')}\n\nВыберите обменник:`,
-      markup: kb([...exs.map((e) => [btn(`${e.active ? '🟢' : '⚪️'} ${e.name} · ${ROLE_ICON[e.my_role]}`, `m:ex:${e.id}`)]), [btn('🪪 Мой профиль', `m:pf:${user}`)]]),
+      markup: kb([...exs.map((e) => [btn(`${e.active ? '🟢' : '⚪️'} ${e.name}`, `m:ex:${e.id}`)]), [btn('🪪 Мой профиль', `m:pf:${user}`)]]),
     };
   }
   return null;
@@ -94,7 +94,7 @@ async function scrExchanger(user, exId) {
   const role = await sv.memberRole(ex.id, user);
   const admin = isAdmin(user);
   need(admin || role);
-  const manage = admin || role === 'lead';
+  const manage = admin || !!role;
   const team = await sv.teamOf(ex.id);
   const accs = await q.get("SELECT COUNT(*) AS n FROM accounts a JOIN payees p ON p.id = a.payee_id WHERE p.exchanger_id = :e AND p.active = 1 AND a.status = 'active'", { ':e': ex.id });
   const today = await q.get('SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS sum FROM orders WHERE exchanger_id = :e AND status = :s AND created_at >= :t', { ':e': ex.id, ':s': S.accepted, ':t': todayStart() });
@@ -108,7 +108,7 @@ async function scrExchanger(user, exId) {
     `💳 Счетов выдаётся: ${accs.n}`,
     `👥 В команде: ${team.length}`,
     `✅ Сегодня принято: ${today.n} на ${esc(ui.rub(today.sum))}`,
-    role ? `\nВаша роль: ${sv.ROLE[role]}` : null,
+    role ? `\nВы — ${sv.ROLE[role]}` : null,
   ].filter((x) => x !== null).join('\n');
   const rows = [
     [btn('💳 Счета', `m:accs:${ex.id}`), btn('👥 Команда', `m:team:${ex.id}`)],
@@ -157,21 +157,20 @@ async function scrTeam(user, exId) {
   const rm = [];
   for (const m of team) {
     const name = await sv.personName(m.tg_id);
-    lines.push(`${ROLE_ICON[m.role]} ${esc(name)} — ${sv.ROLE[m.role]}${m.tg_id === user ? ' (вы)' : ''}`);
-    const canRemove = m.tg_id !== user && (admin || (role === 'lead' && m.role === 'support'));
+    lines.push(`👤 ${esc(name)}${m.tg_id === user ? ' (вы)' : ''}`);
+    const canRemove = m.tg_id !== user && (admin || !!role);
     if (canRemove) rm.push(btn(`✖ ${short(name, 18)}`, `m:rmc:${m.id}`));
   }
-  const manage = admin || role === 'lead';
+  const manage = admin || !!role;
   const pending = await sv.pendingOf(ex.id);
   if (pending.length) lines.push('', '⏳ Ждут первого сообщения боту:');
   for (const p of pending) {
-    lines.push(`${ROLE_ICON[p.role]} @${esc(p.username)} — ${sv.ROLE[p.role]}`);
-    if (admin || (manage && p.role === 'support')) rm.push(btn(`✖ @${short(p.username, 17)}`, `a:pdel:${p.id}`));
+    lines.push(`⏳ @${esc(p.username)}`);
+    if (manage) rm.push(btn(`✖ @${short(p.username, 17)}`, `a:pdel:${p.id}`));
   }
   const rows = manage ? rows2(await Promise.all(team.filter((m) => m.tg_id !== user).map(async (m) => btn(`🪪 ${short(await sv.personName(m.tg_id), 18)}`, `m:pf:${m.tg_id}`)))) : [];
   rows.push(...rows2(rm));
-  if (manage) rows.push([btn('➕ Саппорт по @username', `i:mbr:${ex.id}`), btn('🔗 Ссылкой', `a:inv:${ex.id}:s`)]);
-  if (admin) rows.push([btn('➕ Руководитель по @username', `i:mbrl:${ex.id}`), btn('🔗 Ссылкой', `a:inv:${ex.id}:l`)]);
+  if (manage) rows.push([btn('➕ По @username', `i:mbr:${ex.id}`), btn('🔗 Ссылкой', `a:inv:${ex.id}`)]);
   rows.push(back(`m:ex:${ex.id}`));
   return {
     text: [
@@ -181,7 +180,7 @@ async function scrTeam(user, exId) {
       '',
       manage
         ? `Добавить человека можно по @username (или Telegram ID) либо одноразовой ссылкой на ${INVITE_TTL_HOURS} ч. Если человек ещё не писал боту, роль включится, когда он напишет.`
-        : 'Добавляет и удаляет сотрудников руководитель команды.',
+        : '',
     ].join('\n'),
     markup: kb(rows),
   };
@@ -193,13 +192,13 @@ async function scrRemoveConfirm(user, memberId) {
   need(await sv.canManage(user, m.exchanger_id));
   const name = await sv.personName(m.tg_id);
   return {
-    text: `Удалить ${b(name)} (${sv.ROLE[m.role]}) из команды?\n\nОн перестанет видеть заявки и нажимать кнопки в чате.`,
+    text: `Удалить ${b(name)} из команды?\n\nОн перестанет видеть заявки и нажимать кнопки в чате.`,
     markup: kb([[btn('🗑 Да, удалить', `a:rm:${m.id}`), btn('Отмена', `m:team:${m.exchanger_id}`)]]),
   };
 }
 
-async function scrInvite(user, exId, roleKey) {
-  const role = roleKey === 'l' ? 'lead' : 'support';
+async function scrInvite(user, exId) {
+  const role = sv.MEMBER;
   const ex = await byId('exchangers', exId);
   need(ex, 'Обменник не найден.');
   const c = await sv.createInvite(ex.id, role, user);
@@ -210,11 +209,11 @@ async function scrInvite(user, exId, roleKey) {
     const share = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(`Приглашение в команду «${ex.name}»`)}`;
     rows.push([urlBtn('📤 Переслать приглашение', share)]);
   }
-  rows.push([btn('➕ Ещё одно', `a:inv:${ex.id}:${roleKey}`)]);
+  rows.push([btn('➕ Ещё одно', `a:inv:${ex.id}`)]);
   rows.push(back(`m:team:${ex.id}`, '⬅️ К команде'));
   return {
     text: [
-      `✉️ ${b(`Приглашение: ${sv.ROLE[role]} в «${ex.name}»`)}`,
+      `✉️ ${b(`Приглашение в команду «${ex.name}»`)}`,
       '',
       link ? `Ссылка: ${esc(link)}` : null,
       `Или пусть человек отправит боту: ${code(`/join ${c}`)}`,
@@ -231,7 +230,7 @@ async function scrAccounts(user, exId) {
   const admin = isAdmin(user);
   const role = await sv.memberRole(ex.id, user);
   need(admin || role);
-  const manage = admin || role === 'lead';
+  const manage = admin || !!role;
   const payees = await q.all('SELECT * FROM payees WHERE exchanger_id = :e ORDER BY active DESC, id', { ':e': ex.id });
   const lines = [`💳 ${b(`Счета «${ex.name}»`)}`];
   const rows = [];
@@ -384,12 +383,10 @@ export async function scrProfile(viewer, tgId) {
   const self = viewer === tgId;
   let clientUnpaid = [];
   const memberships = await q.all('SELECT m.*, e.name AS ex_name FROM team_members m JOIN exchangers e ON e.id = m.exchanger_id WHERE m.tg_id = :t ORDER BY e.priority, e.id', { ':t': tgId });
+  // Коллеги по команде видят профили друг друга
   let leadOf = [];
   if (!admin && !self) {
-    leadOf = memberships.filter((m) => m.role === 'support');
-    const mine = [];
-    for (const m of leadOf) if ((await sv.memberRole(m.exchanger_id, viewer)) === 'lead') mine.push(m);
-    leadOf = mine;
+    for (const m of memberships) if (await sv.memberRole(m.exchanger_id, viewer)) leadOf.push(m);
     need(leadOf.length);
   }
   const person = await q.get('SELECT * FROM people WHERE tg_id = :t', { ':t': tgId });
@@ -406,7 +403,7 @@ export async function scrProfile(viewer, tgId) {
   ];
   const roles = [];
   if (isAdmin(tgId)) roles.push('🛠 сотрудник сети');
-  for (const m of memberships) roles.push(`${ROLE_ICON[m.role]} ${sv.ROLE[m.role]} · ${esc(m.ex_name)}`);
+  for (const m of memberships) roles.push(`👤 ${sv.ROLE[m.role]} · ${esc(m.ex_name)}`);
   if (client && !memberships.length && !isAdmin(tgId)) roles.push(client.active ? '🟢 клиент' : '⛔ клиент, доступ отключён');
   if (roles.length <= 1) lines.push(`${b('Роль')}: ${roles[0] ?? 'нет'}`);
   else lines.push(`${b('Роли')}:`, ...roles.map((r) => `  ${r}`));
@@ -453,7 +450,7 @@ export async function scrProfile(viewer, tgId) {
   if (admin) rows.push(...rows2(clientUnpaid.slice(0, 4).map((o) => btn(`💸 Выплата №${o.id} · ${sv.usdtDue(o)} USDT`, `m:po:${o.id}`))));
   if (admin && client && !memberships.length) rows.push([btn(client.active ? '⛔ Отключить клиента' : '✅ Включить клиента', `a:clt:${tgId}`)]);
   for (const m of memberships) {
-    const canRm = !self && (admin || (m.role === 'support' && leadOf.some((x) => x.id === m.id)));
+    const canRm = !self && (admin || leadOf.some((x) => x.id === m.id));
     if (canRm) rows.push([btn(`✖ Убрать из «${short(m.ex_name, 18)}»`, `m:rmc:${m.id}`)]);
   }
   rows.push([btn('🔄 Обновить', `m:pf:${tgId}`)]);
@@ -502,8 +499,7 @@ const PROMPTS = {
   banksyn: 'Пришлите синонимы через запятую, например: Сбер, СберБанк Онлайн',
   po: 'Пришлите сумму USDT и, если есть, хеш транзакции через пробел. Например:\n157.07 0x3f2a…',
   find: 'Пришлите @username или Telegram ID пользователя.',
-  mbr: 'Пришлите @username саппорта (или его Telegram ID).',
-  mbrl: 'Пришлите @username руководителя (или его Telegram ID).',
+  mbr: 'Пришлите @username нового сотрудника команды (или его Telegram ID).',
   cloff: 'Пришлите Telegram ID клиента, которого нужно отключить.',
   clon: 'Пришлите Telegram ID клиента, которого нужно включить.',
 };
@@ -639,7 +635,7 @@ export async function handleInput(msg) {
       }
       case 'mbr':
       case 'mbrl': {
-        const r = await sv.grantRole(data.ex, text, d.kind === 'mbrl' ? 'lead' : 'support', user);
+        const r = await sv.grantRole(data.ex, text, sv.MEMBER, user);
         await clearDialog(user);
         if (r.status === 'added') await ui.html(chat, `✅ ${b(await sv.personName(r.tgId))} добавлен в команду.`);
         else await ui.html(chat, `⏳ @${esc(r.username)} ещё не писал боту. Роль включится, как только он напишет боту что угодно (ждём ${PENDING_ROLE_TTL_HOURS} ч).\n\nЧтобы было быстрее, попросите его открыть бота и нажать «Старт».`);

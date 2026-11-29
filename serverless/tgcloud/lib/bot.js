@@ -72,21 +72,17 @@ async function staffWelcome(chatId, user, extra = '') {
   await menu.sendHome(chatId, user);
 }
 
-const ROLE_HOW = {
-  lead: 'Вы руководитель: в меню можно менять курс, счета (телефон и банк) и добавлять саппортов.',
-  support: 'Заявки приходят в чат команды: выберите счёт кнопкой, а когда клиент пришлёт чек — проверьте поступление в банке и нажмите «Деньги поступили».',
-};
+const HOW = 'Заявки приходят в чат команды: выберите счёт кнопкой, а когда клиент пришлёт чек — проверьте поступление в банке и нажмите «Деньги поступили». В меню можно менять курс и счета (телефон и банк) и приглашать коллег.';
 
 async function roleWelcome(chatId, user, list) {
-  const head = list.map(({ ex, role }) => `🎉 ${ui.b(`Вы в команде «${ex.name}»`)} · ${sv.ROLE[role]}`).join('\n');
-  const how = list.some((x) => x.role === 'lead') ? ROLE_HOW.lead : ROLE_HOW.support;
-  await staffWelcome(chatId, user, `${head}\n\n${ui.esc(how)}\n\n`);
+  const head = list.map(({ ex }) => `🎉 ${ui.b(`Вы в команде «${ex.name}»`)}`).join('\n');
+  await staffWelcome(chatId, user, `${head}\n\n${ui.esc(HOW)}\n\n`);
 }
 
 async function joinByCode(msg, code) {
   try {
     const { ex, role } = await sv.acceptInvite(code, msg.from);
-    await staffWelcome(msg.chat.id, msg.from.id, `🎉 ${ui.b(`Добро пожаловать в команду «${ex.name}»!`)}\nВаша роль: ${sv.ROLE[role]}.\n\n${ui.esc(ROLE_HOW[role])}\n\n`);
+    await staffWelcome(msg.chat.id, msg.from.id, `🎉 ${ui.b(`Добро пожаловать в команду «${ex.name}»!`)}\n\n${ui.esc(HOW)}\n\n`);
   } catch (e) {
     if (e instanceof sv.UserError) return ui.html(msg.chat.id, `⚠️ ${ui.esc(e.message)}`);
     throw e;
@@ -106,8 +102,43 @@ function receiptFile(msg) {
   return { fileId: d.file_id, uniqueId: d.file_unique_id, kind: 'document', size: d.file_size || 0, isPdf };
 }
 
+// ---------- бот работает только в чатах команд обменников ----------
+
+const GROUP_TYPES = ['group', 'supergroup', 'channel'];
+const boundExchanger = (chatId) => q.get('SELECT * FROM exchangers WHERE chat_id = :c', { ':c': chatId });
+
+/** Выйти из чата, который не привязан к обменнику, и сообщить сети. */
+async function leaveForeignChat(chat, from) {
+  await ui.html(chat.id, 'Этот бот работает только в чатах команд обменников, которые подключила сеть. Выхожу из чата.');
+  try { await api.leaveChat({ chat_id: chat.id }); } catch (e) { console.error('leaveChat failed', e?.description || e?.message || e); }
+  await audit(from?.id ?? null, 'left_foreign_chat', 'chat', null, { chat_id: chat.id, title: chat.title || null });
+  const who = from ? ui.esc(sv.displayName(from)) + (from.username ? ` @${ui.esc(from.username)}` : '') + ` · ID ${ui.code(from.id)}` : 'неизвестно кто';
+  await ui.toAdmins(`🚪 Бота добавили в посторонний чат «${ui.esc(chat.title || chat.id)}» (${who}). Бот вышел.`);
+}
+
+/** Бота добавили в чат или изменили его права. */
+export async function onMyChatMember(upd) {
+  await sv.tick();
+  const chat = upd?.chat;
+  if (!chat || !GROUP_TYPES.includes(chat.type)) return;
+  const status = upd.new_chat_member?.status;
+  if (!['member', 'administrator'].includes(status)) return; // бота удалили — ничего не делаем
+  if (await boundExchanger(chat.id)) return;
+  if (chat.type !== 'channel' && upd.from && isAdmin(upd.from.id)) {
+    // Сотрудник сети добавил бота: ждём привязку (ссылка из меню присылает /start bind_<№> сама)
+    return ui.html(chat.id, `Чат ещё не привязан к обменнику. Сотрудник сети: отправьте здесь ${ui.code('/bind <№ обменника>')} или откройте меню → обменник → «Привязать чат».`);
+  }
+  return leaveForeignChat(chat, upd.from);
+}
+
 async function onGroupMessage(msg, c) {
-  if (!c || !isAdmin(msg.from.id)) return;
+  if (msg.chat.type === 'channel') return leaveForeignChat(msg.chat, null);
+  if (!isAdmin(msg.from.id)) {
+    // Посторонний чат (бот попал туда раньше или чат отвязали) — выходим
+    if (!(await boundExchanger(msg.chat.id))) return leaveForeignChat(msg.chat, msg.from);
+    return;
+  }
+  if (!c) return;
   // Ссылка «Добавить бота в чат» из меню присылает /start bind_<№>
   const bind = c.cmd === 'start' && /^bind_(\d+)$/.exec(c.args);
   const reply = bind ? await adminCommand('bind', bind[1], msg) : await adminCommand(c.cmd, c.args, msg);
@@ -116,6 +147,7 @@ async function onGroupMessage(msg, c) {
 
 export async function onMessage(msg) {
   await sv.tick();
+  if (msg.chat?.type === 'channel') return leaveForeignChat(msg.chat, null);
   if (!msg.from || msg.from.is_bot) return;
   const c = parseCommand(msg.text);
   if (msg.chat.type !== 'private') return onGroupMessage(msg, c);

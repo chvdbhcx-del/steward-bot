@@ -35,7 +35,7 @@ export async function memberRole(exchangerId, tgId) {
 
 export const leadExchangers = (tgId) =>
   q.all(
-    "SELECT e.* FROM exchangers e JOIN team_members m ON m.exchanger_id = e.id WHERE m.tg_id = :t AND m.role = 'lead'",
+    'SELECT e.* FROM exchangers e JOIN team_members m ON m.exchanger_id = e.id WHERE m.tg_id = :t',
     { ':t': tgId },
   );
 
@@ -43,8 +43,8 @@ export const leadExchangers = (tgId) =>
 
 async function checkLead(payee, tgId) {
   if (isAdmin(tgId)) return;
-  if ((await memberRole(payee.exchanger_id, tgId)) !== 'lead') {
-    throw new UserError('Править счета может только руководитель этой команды.');
+  if (!(await memberRole(payee.exchanger_id, tgId))) {
+    throw new UserError('Править счета может только сотрудник этой команды.');
   }
 }
 
@@ -358,17 +358,23 @@ export async function personName(tgId) {
   return p.username ? `${p.name} (@${p.username})` : p.name;
 }
 
-export const ROLE = { lead: 'руководитель', support: 'саппорт' };
+/**
+ * В команде одна роль — «сотрудник команды»: принимает заявки, проверяет чеки,
+ * меняет курс и счета, приглашает и удаляет коллег. Старые значения
+ * lead/support в базе означают то же самое.
+ */
+export const MEMBER = 'member';
+export const ROLE = { member: 'сотрудник команды', lead: 'сотрудник команды', support: 'сотрудник команды' };
 
 export const teamOf = (exchangerId) =>
-  q.all("SELECT * FROM team_members WHERE exchanger_id = :e ORDER BY CASE role WHEN 'lead' THEN 0 ELSE 1 END, id", { ':e': exchangerId });
+  q.all("SELECT * FROM team_members WHERE exchanger_id = :e ORDER BY id", { ':e': exchangerId });
 
 export const memberExchangers = (tgId) =>
   q.all('SELECT e.*, m.role AS my_role FROM exchangers e JOIN team_members m ON m.exchanger_id = e.id WHERE m.tg_id = :t ORDER BY e.priority, e.id', { ':t': tgId });
 
 /** Сотрудник сети — всё; руководитель команды — свой обменник. */
 export async function canManage(tgId, exchangerId) {
-  return isAdmin(tgId) || (await memberRole(exchangerId, tgId)) === 'lead';
+  return isAdmin(tgId) || !!(await memberRole(exchangerId, tgId));
 }
 
 export async function setMember(exchangerId, tgId, role, actor) {
@@ -381,8 +387,8 @@ export async function setMember(exchangerId, tgId, role, actor) {
 
 export async function removeMember(member, actor) {
   if (!isAdmin(actor)) {
-    if ((await memberRole(member.exchanger_id, actor)) !== 'lead') throw new UserError('Удалять сотрудников может руководитель команды.');
-    if (member.role === 'lead') throw new UserError('Руководителя удаляет сотрудник сети.');
+    if (!(await memberRole(member.exchanger_id, actor))) throw new UserError('Удалять сотрудников может только сотрудник этой команды.');
+    if (member.tg_id === actor) throw new UserError('Себя удалить нельзя. Попросите коллегу или сотрудника сети.');
   }
   await q.run('DELETE FROM team_members WHERE id = :id', { ':id': member.id });
   await audit(actor, 'member_removed', 'exchanger', member.exchanger_id, { tg_id: member.tg_id, role: member.role });
@@ -397,12 +403,9 @@ function randomCode() {
 }
 
 /** Одноразовое приглашение. Руководитель приглашает саппортов, сотрудник сети — всех. */
-export async function createInvite(exchangerId, role, actor) {
-  if (!['lead', 'support'].includes(role)) throw new UserError('Неизвестная роль.');
-  if (!isAdmin(actor)) {
-    if ((await memberRole(exchangerId, actor)) !== 'lead') throw new UserError('Приглашать может руководитель команды.');
-    if (role !== 'support') throw new UserError('Руководителя приглашает сотрудник сети.');
-  }
+export async function createInvite(exchangerId, role = MEMBER, actor) {
+  role = MEMBER;
+  if (!isAdmin(actor) && !(await memberRole(exchangerId, actor))) throw new UserError('Приглашать может только сотрудник этой команды.');
   const t = now();
   const code = randomCode();
   await insert('invites', { code, exchanger_id: exchangerId, role, created_by: actor, created_at: t, expires_at: t + INVITE_TTL_HOURS * 3600 });
@@ -446,11 +449,9 @@ export function normUsername(raw) {
   return m ? m[1].toLowerCase() : null;
 }
 
-async function checkGrant(exchangerId, role, actor) {
-  if (!['lead', 'support'].includes(role)) throw new UserError('Неизвестная роль.');
+async function checkGrant(exchangerId, actor) {
   if (isAdmin(actor)) return;
-  if ((await memberRole(exchangerId, actor)) !== 'lead') throw new UserError('Добавлять сотрудников может руководитель команды.');
-  if (role !== 'support') throw new UserError('Руководителя назначает сотрудник сети.');
+  if (!(await memberRole(exchangerId, actor))) throw new UserError('Добавлять сотрудников может только сотрудник этой команды.');
 }
 
 async function announceMember(ex, tgId, role, actor) {
@@ -466,8 +467,9 @@ async function announceMember(ex, tgId, role, actor) {
  * Иначе роль ждёт PENDING_ROLE_TTL_HOURS и включается, когда он напишет боту.
  * Возвращает { status: 'added', tgId } или { status: 'pending', username }.
  */
-export async function grantRole(exchangerId, who, role, actor) {
-  await checkGrant(exchangerId, role, actor);
+export async function grantRole(exchangerId, who, role = MEMBER, actor) {
+  role = MEMBER;
+  await checkGrant(exchangerId, actor);
   const ex = await byId('exchangers', exchangerId);
   if (!ex) throw new UserError('Обменник не найден.');
   const raw = String(who || '').trim();
@@ -495,7 +497,7 @@ export const pendingOf = (exchangerId) =>
   q.all('SELECT * FROM pending_roles WHERE exchanger_id = :e AND used_by IS NULL AND expires_at >= :t ORDER BY id', { ':e': exchangerId, ':t': now() });
 
 export async function cancelPending(p, actor) {
-  await checkGrant(p.exchanger_id, p.role, actor);
+  await checkGrant(p.exchanger_id, actor);
   await q.run('DELETE FROM pending_roles WHERE id = :id AND used_by IS NULL', { ':id': p.id });
   await audit(actor, 'role_pending_cancelled', 'exchanger', p.exchanger_id, { username: p.username });
 }

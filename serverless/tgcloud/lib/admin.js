@@ -13,8 +13,8 @@ export const HELP = `Текстовые команды сотрудника се
 /exchangers — список
 /exchanger <№> priority <n> | rate <курс> | on | off
 /bind <№> — отправить в чате обменника, чтобы привязать чат
-/invite <№ обменника> lead|support — ссылка-приглашение
-/member_add <№ обменника> <Telegram ID или @username> lead|support
+/invite <№ обменника> — ссылка-приглашение в команду
+/member_add <№ обменника> <Telegram ID или @username>
 /member_del <№ обменника> <Telegram ID>
 
 Получатели и счета
@@ -54,9 +54,9 @@ export async function adminCommand(cmd, args, msg) {
       return HELP;
 
     case 'invite': {
-      if (a.length !== 2 || !isInt(a[0]) || !['lead', 'support'].includes(a[1])) return 'Формат: /invite <№ обменника> lead|support';
+      if (a.length < 1 || !isInt(a[0])) return 'Формат: /invite <№ обменника>';
       if (!(await byId('exchangers', Number(a[0])))) return 'Обменник не найден.';
-      const c = await sv.createInvite(Number(a[0]), a[1], me);
+      const c = await sv.createInvite(Number(a[0]), sv.MEMBER, me);
       return `Приглашение создано. Человек должен отправить боту:\n/join ${c}\nИли откройте меню → Обменники → Команда, там есть готовая ссылка.`;
     }
 
@@ -97,9 +97,9 @@ export async function adminCommand(cmd, args, msg) {
       return `Готово: №${e.id} ${e.name}, приоритет ${e.priority}, курс ${e.rate}, ${e.active ? 'активен' : 'отключён'}.`;
     }
     case 'member_add': {
-      if (a.length !== 3 || !isInt(a[0]) || !['lead', 'support'].includes(a[2])) return 'Формат: /member_add <№ обменника> <Telegram ID или @username> lead|support';
+      if (a.length < 2 || !isInt(a[0])) return 'Формат: /member_add <№ обменника> <Telegram ID или @username>';
       try {
-        const r = await sv.grantRole(Number(a[0]), a[1], a[2], me);
+        const r = await sv.grantRole(Number(a[0]), a[1], sv.MEMBER, me);
         return r.status === 'added'
           ? 'Готово.'
           : `@${r.username} ещё не писал боту. Роль включится, как только он напишет боту (ждём ${PENDING_ROLE_TTL_HOURS} ч).`;
