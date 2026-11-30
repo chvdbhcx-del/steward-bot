@@ -2,11 +2,13 @@ import { readFileSync } from 'node:fs';
 import * as schema from '../tgcloud/schema.js';
 import { resetDb, db } from './fake-sdk/db.js';
 import { calls, files } from './fake-sdk/index.js';
+import { resetBanksCache } from '../tgcloud/lib/banks.js';
 
 export const fixture = (name) => new Uint8Array(readFileSync(new URL(`./fixtures/${name}`, import.meta.url)));
 
 export async function freshWorld() {
   resetDb(schema);
+  resetBanksCache();
   calls.length = 0;
   files.clear();
   const ins = async (sql, p) => (await db.run(sql + ' RETURNING id', p)).rows[0].id;

@@ -165,7 +165,6 @@ test('любой сотрудник команды правит счета св�
 test('сквозной сценарий через обработчики', async () => {
   await freshWorldEmpty();
   const admin = (t, chat) => onMessage(msg(1, t, chat));
-  await admin('/bank_add Сбербанк | Сбер, СберБанк Онлайн');
   await admin('/exchanger_add Alpha | 1 | 95,5');
   await admin('/payee_add 1 | Иванов Иван Иванович | 770000000082');
   assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('только юрлицо или ИП')).length);
@@ -322,7 +321,7 @@ test('сотрудник другой команды не видит чужие 
   assert.ok(calls.filter((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.').length >= 2);
 });
 
-test('экраны заявок, банков и клиентов открываются', async () => {
+test('экраны заявок и клиентов открываются', async () => {
   await issued();
   for (const f of ['today', 'review', 'team', 'open']) {
     await onCallback(cbm(1, `m:ord:${f}`));
@@ -330,8 +329,6 @@ test('экраны заявок, банков и клиентов открыва
   }
   await onCallback(cbm(1, 'm:ord:open'));
   assert.match(lastEdit().text, /№\d+ · 1 000,00 ₽ · Реквизиты выданы · Alpha/);
-  await onCallback(cbm(1, 'm:banks'));
-  assert.match(lastEdit().text, /Сбербанк/);
   await onCallback(cbm(1, 'm:cl'));
   assert.match(lastEdit().text, /Всего: 1/);
 });
@@ -604,6 +601,7 @@ async function freshWorldEmpty() {
   const { resetDb } = await import('./fake-sdk/db.js');
   const schema = await import('../tgcloud/schema.js');
   resetDb(schema);
+  (await import('../tgcloud/lib/banks.js')).resetBanksCache();
   calls.length = 0;
 }
 
@@ -623,8 +621,12 @@ test('заявка без банка: бот предлагает банки к�
   const ask = sent((c) => c.chat_id === 500 && c.text?.includes('Из какого банка')).at(-1);
   const names = buttons(ask).map((x) => x.text);
   assert.deepEqual(names.sort(), ['Сбербанк', 'Т-Банк'].sort());
-  await onMessage(msg(500, '15000\nПочта Банк'));
-  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Не знаю банк «Почта Банк»')).length);
+  await onMessage(msg(500, '15000\nБанк Рога и Копыта'));
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Не знаю банк «Банк Рога и Копыта»')).length);
+  // встроенный банк, где сейчас нет счетов: заявка не создаётся, бот предлагает другие
+  await onMessage(msg(500, '15000\nПочта'));
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('В банке <b>Почта Банк</b> сейчас нет реквизитов')).length);
+  assert.equal(await db.get('SELECT id FROM orders'), null);
   const sber = buttons(ask).find((x) => x.text === 'Сбербанк');
   await onCallback(cbm(500, sber.callback_data));
   const o = await order(1);
@@ -636,8 +638,14 @@ test('заявка без банка: бот предлагает банки к�
 test('нет счёта в банке клиента — клиенту предлагают другой банк', async () => {
   await db.run("UPDATE accounts SET status = 'disabled' WHERE id = :a", { ':a': w.a2 });
   await onMessage(msg(500, '15000\nТ-Банк'));
+  assert.equal(await db.get('SELECT id FROM orders'), null);
+  const ask = sent((c) => c.chat_id === 500 && c.text?.includes('В банке <b>Т-Банк</b> сейчас нет реквизитов')).at(-1);
+  assert.deepEqual(buttons(ask).map((x) => x.text), ['Сбербанк']);
+  // лимит суммы: счёт есть, но не на эту сумму — заявка создаётся и честно не находит реквизиты
+  await db.run('UPDATE accounts SET max_amount = 100000 WHERE id = :a', { ':a': w.a1 });
+  await onMessage(msg(500, '15000\nСбер'));
   assert.equal((await order(1)).status, S.noRequisites);
-  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('в банке <b>Т-Банк</b>') && c.text.includes('другой банк')).length);
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('в банке <b>Сбербанк</b>') && c.text.includes('другой банк')).length);
 });
 
 test('сотрудник команды сам заводит получателя ООО/ИП, сеть получает уведомление', async () => {
@@ -704,4 +712,21 @@ test('профиль клиента у сети: имя — ссылка в Tele
   await db.run("UPDATE people SET username = 'maria_k' WHERE tg_id = 500");
   await onCallback(cbm(1, 'm:pf:500'));
   assert.ok(buttons(lastEdit()).some((x) => x.url === 'https://t.me/maria_k' && x.text.includes('Написать')));
+});
+
+test('встроенный справочник банков: синонимы и выбор банка кнопкой при вводе счёта', async () => {
+  for (const [raw, name] of [['сбер', 'Сбербанк'], ['Тинькофф', 'Т-Банк'], ['альфа', 'Альфа-Банк'], ['ВТБ', 'ВТБ'], ['Райф', 'Райффайзенбанк'], ['озон', 'Озон Банк']]) {
+    assert.equal((await sv.findBank(raw))?.name, name, raw);
+  }
+  // уже заведённые банки не дублируются
+  assert.equal((await db.get("SELECT COUNT(*) AS n FROM banks WHERE name = 'Сбербанк'")).n, 1);
+  await onCallback(cbm(11, `i:accadd:${w.p1}`));
+  await onMessage(msg(11, '+79031112233'));
+  const pick = calls.filter((c) => c.chat_id === 11 && c.reply_markup?.inline_keyboard).at(-1);
+  const names = buttons(pick).map((x) => x.text);
+  assert.deepEqual(names.slice(0, 4), ['Сбербанк', 'Т-Банк', 'Альфа-Банк', 'ВТБ']);
+  assert.ok(names.length > 15);
+  // в панели сети больше нет «Банков»
+  await onCallback(cbm(1, 'm:home'));
+  assert.ok(!buttons(lastEdit()).some((x) => x.text.includes('Банки')));
 });
