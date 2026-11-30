@@ -27,11 +27,6 @@ export const HELP = `Текстовые команды сотрудника се
 /client_add <Telegram ID> | Имя | own или foreign
 /client_off <Telegram ID>
 
-Банки
-/bank_add Название | синоним1, синоним2
-/bank_syn Название | синоним1, синоним2 — заменить синонимы
-/banks
-
 Заявки
 /orders — за сегодня (UTC)
 /orders status <статус> | client <Telegram ID> | exchanger <№>`;
@@ -42,7 +37,6 @@ const pipe = (args, n) => {
 };
 const isInt = (s) => /^\d+$/.test(s || '');
 const rateOk = (s) => /^\d+([.,]\d+)?$/.test(s || '') && Number(s.replace(',', '.')) > 0;
-const syns = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
 
 /** Возвращает текст ответа или null, если команда не админская. */
 export async function adminCommand(cmd, args, msg) {
@@ -155,22 +149,6 @@ export async function adminCommand(cmd, args, msg) {
       await update('clients', c.id, { active: 0 });
       await audit(me, 'client_off', 'client', c.id);
       return 'Клиент отключён.';
-    }
-    case 'bank_add': {
-      const p = pipe(args, 2);
-      if (!p) return 'Формат: /bank_add Название | синоним1, синоним2';
-      if (await q.get('SELECT id FROM banks WHERE name = :n', { ':n': p[0] })) return 'Такой банк уже есть. Синонимы: /bank_syn';
-      const id = await insert('banks', { name: p[0], synonyms: JSON.stringify(syns(p[1])) });
-      await audit(me, 'bank_added', 'bank', id, { name: p[0] });
-      return `Банк «${p[0]}» добавлен.`;
-    }
-    case 'bank_syn': {
-      const p = pipe(args, 2);
-      const b = p ? await q.get('SELECT * FROM banks WHERE name = :n', { ':n': p[0] }) : null;
-      if (!b) return 'Формат: /bank_syn Название | синоним1, синоним2';
-      await update('banks', b.id, { synonyms: JSON.stringify(syns(p[1])) });
-      await audit(me, 'bank_synonyms', 'bank', b.id, { old: b.synonyms, new: syns(p[1]) });
-      return 'Синонимы обновлены.';
     }
     case 'orders': {
       let where = 'created_at >= :since', params = { ':since': Math.floor(Date.now() / 86400000) * 86400 };

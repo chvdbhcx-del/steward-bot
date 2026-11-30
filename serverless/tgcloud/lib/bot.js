@@ -213,15 +213,17 @@ export async function onMessage(msg) {
     if (!req) return ui.html(msg.chat.id, `Не понял заявку. Напишите сумму и банк, из которого будете платить, например:\n${ui.code('15000\nСбер')}`);
     const bank = req.bank ? await sv.findBank(req.bank) : null;
     if (!bank) return askBank(msg.chat.id, req.amount, req.bank);
+    // Банк известен, но счетов в нём сейчас нет ни у одного обменника — сразу предложить другие
+    if (!(await sv.availableBanks()).some((x) => x.id === bank.id)) return askBank(msg.chat.id, req.amount, null, bank);
     return startOrder(msg.chat.id, client, req.amount, bank);
   }
 }
 
 /** Сумма без банка или банк не распознан: показать банки, где сейчас есть реквизиты. */
-async function askBank(chatId, amount, raw) {
+async function askBank(chatId, amount, raw, missing = null) {
   const banks = await sv.availableBanks();
   if (!banks.length) return ui.html(chatId, '😔 Сейчас нет свободных реквизитов. Попробуйте чуть позже.');
-  const head = raw ? `Не знаю банк «${ui.esc(raw)}».` : `Из какого банка будете платить ${ui.b(`${formatAmount(amount).replace(/,00$/, '')} ₽`)}?`;
+  const head = missing ? `В банке ${ui.b(missing.name)} сейчас нет реквизитов.` : raw ? `Не знаю банк «${ui.esc(raw)}».` : `Из какого банка будете платить ${ui.b(`${formatAmount(amount).replace(/,00$/, '')} ₽`)}?`;
   const rows = [];
   for (let i = 0; i < banks.length; i += 2) rows.push(banks.slice(i, i + 2).map((bk) => ui.btn(bk.name, `ob:${amount}:${bk.id}`)));
   return ui.html(chatId, `${head} Выберите банк кнопкой или напишите заявку так:\n${ui.code(`${Math.floor(amount / 100)}\n${banks[0].name}`)}`, { reply_markup: ui.kb(rows) });

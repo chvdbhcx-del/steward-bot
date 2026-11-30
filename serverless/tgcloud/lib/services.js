@@ -5,6 +5,7 @@ import { S } from './status.js';
 import { normName, formatPhone, payeeKind } from './normalize.js';
 import { checkPdf, sha256hex } from './receipt.js';
 import * as ui from './ui.js';
+import { allBanks } from './banks.js';
 import { OFFER_TIMEOUT_SEC, RECEIPT_TIMEOUT_MIN, AMOUNT_TOLERANCE_KOP, RECEIPT_AUTO_HINT, INVITE_TTL_HOURS, PENDING_ROLE_TTL_HOURS, isAdmin } from './config.js';
 
 export class UserError extends Error {}
@@ -13,7 +14,7 @@ export class UserError extends Error {}
 
 export async function findBank(raw) {
   const key = normName(raw);
-  for (const b of await q.all('SELECT * FROM banks')) {
+  for (const b of await allBanks()) {
     const names = [b.name, ...JSON.parse(b.synonyms || '[]')];
     if (names.some((n) => normName(n) === key)) return b;
   }
