@@ -132,18 +132,29 @@ export async function onMyChatMember(upd) {
   return leaveForeignChat(chat, upd.from);
 }
 
+const PANEL_CMDS = ['start', 'menu', 'accounts', 'requisites'];
+
 async function onGroupMessage(msg, c) {
   if (msg.chat.type === 'channel') return leaveForeignChat(msg.chat, null);
-  if (!isAdmin(msg.from.id)) {
-    // Посторонний чат (бот попал туда раньше или чат отвязали) — выходим
-    if (!(await boundExchanger(msg.chat.id))) return leaveForeignChat(msg.chat, msg.from);
-    return;
-  }
+  const admin = isAdmin(msg.from.id);
+  const ex = await boundExchanger(msg.chat.id);
+  // Посторонний чат (бот попал туда раньше или чат отвязали) — выходим
+  if (!admin && !ex) return leaveForeignChat(msg.chat, msg.from);
   if (!c) return;
+  // Панель обменника: /start, /menu, /accounts в чате команды
+  if (ex && PANEL_CMDS.includes(c.cmd) && !c.args && (admin || (await sv.memberRole(ex.id, msg.from.id)))) {
+    return menu.groupPanel(msg.chat.id, ex);
+  }
+  if (!admin) return;
   // Ссылка «Добавить бота в чат» из меню присылает /start bind_<№>
   const bind = c.cmd === 'start' && /^bind_(\d+)$/.exec(c.args);
   const reply = bind ? await adminCommand('bind', bind[1], msg) : await adminCommand(c.cmd, c.args, msg);
   if (reply !== null) await ui.send(msg.chat.id, reply);
+  // После привязки сразу показать команде панель
+  if ((bind || c.cmd === 'bind') && !ex) {
+    const now = await boundExchanger(msg.chat.id);
+    if (now) await menu.groupPanel(msg.chat.id, now);
+  }
 }
 
 export async function onMessage(msg) {
@@ -171,6 +182,8 @@ export async function onMessage(msg) {
   const staff = await menu.isStaff(me);
   if (staff) {
     if (msg.text === menu.PROFILE_BUTTON || c?.cmd === 'profile') return menu.sendProfile(msg.chat.id, me);
+    // Кнопки из панели в чате команды: /start accs_1, team_1, ex_1
+    if (c?.cmd === 'start' && (await menu.openDeepLink(msg.chat.id, me, c.args))) return;
     if (msg.text === menu.MENU_BUTTON || c?.cmd === 'menu' || c?.cmd === 'start') {
       if (c?.cmd === 'start') return staffWelcome(msg.chat.id, me, isAdmin(me) ? `🛠 ${ui.b('Панель сотрудника сети')}\nНастраивать всё можно кнопками. Текстовые команды: /help\n\n` : '');
       return menu.sendHome(msg.chat.id, me);
