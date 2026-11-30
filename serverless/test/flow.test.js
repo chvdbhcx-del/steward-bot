@@ -730,3 +730,21 @@ test('встроенный справочник банков: синонимы �
   await onCallback(cbm(1, 'm:home'));
   assert.ok(!buttons(lastEdit()).some((x) => x.text.includes('Банки')));
 });
+
+test('карточка обменника короткая, редкие настройки — в «Ещё»', async () => {
+  await db.run('UPDATE exchangers SET chat_id = NULL WHERE id = :e', { ':e': w.ex1 });
+  await onCallback(cbm(1, `m:ex:${w.ex1}`));
+  const card = lastEdit();
+  assert.ok(card.text.split('\n').length <= 3);
+  assert.match(card.text, /Alpha<\/b> · <b>95\.50<\/b> ₽\/USDT/);
+  assert.equal(buttons(card)[0].callback_data, `m:bind:${w.ex1}`); // не привязан — первым делом привязать
+  assert.ok(!buttons(card).some((x) => x.callback_data.startsWith('i:prio')));
+  await onCallback(cbm(1, `m:exm:${w.ex1}`));
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === `i:prio:${w.ex1}`));
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === `a:exon:${w.ex1}`));
+  // сотруднику команды «Ещё» не показывается и не открывается
+  await onCallback(cbm(10, `m:ex:${w.ex1}`));
+  assert.ok(!buttons(lastEdit()).some((x) => x.callback_data.startsWith('m:exm')));
+  await onCallback(cbm(10, `m:exm:${w.ex1}`));
+  assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.'));
+});

@@ -99,31 +99,39 @@ async function scrExchanger(user, exId) {
   const team = await sv.teamOf(ex.id);
   const accs = await q.get("SELECT COUNT(*) AS n FROM accounts a JOIN payees p ON p.id = a.payee_id WHERE p.exchanger_id = :e AND p.active = 1 AND a.status = 'active'", { ':e': ex.id });
   const today = await q.get('SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS sum FROM orders WHERE exchanger_id = :e AND status = :s AND created_at >= :t', { ':e': ex.id, ':s': S.accepted, ':t': todayStart() });
+  const todayLine = today.n ? ` · сегодня ${today.n} на ${esc(ui.rub(today.sum).replace(',00 ₽', ' ₽'))}` : '';
   const text = [
-    `🏪 ${b(ex.name)}${admin ? ` · №${ex.id}` : ''}`,
-    '',
-    `${ex.active ? '🟢 Принимает заявки' : '⚪️ Отключён'}`,
-    `📈 Курс: ${b(ex.rate)} ₽/USDT`,
-    admin ? `↕️ Очередь: ${ex.priority}` : null,
-    `💬 Чат команды: ${ex.chat_id ? 'привязан' : '⚠️ не привязан'}`,
-    `💳 Счетов выдаётся: ${accs.n}`,
-    `👥 В команде: ${team.length}`,
-    `✅ Сегодня принято: ${today.n} на ${esc(ui.rub(today.sum))}`,
-    role ? `\nВы — ${sv.ROLE[role]}` : null,
+    `🏪 ${b(ex.name)} · ${b(ex.rate)} ₽/USDT`,
+    `${ex.active ? '🟢 принимает заявки' : '⚪️ отключён'}${todayLine}`,
+    ex.chat_id ? null : '⚠️ Чат команды не привязан',
   ].filter((x) => x !== null).join('\n');
-  const rows = [
-    [btn('💳 Счета', `m:accs:${ex.id}`), btn('👥 Команда', `m:team:${ex.id}`)],
-  ];
-  if (manage) rows.push([btn('📈 Изменить курс', `i:rate:${ex.id}`)]);
+  const rows = [];
+  if (admin && !ex.chat_id) rows.push([btn('🔗 Привязать чат команды', `m:bind:${ex.id}`)]);
+  rows.push([btn(`💳 Счета · ${accs.n}`, `m:accs:${ex.id}`), btn(`👥 Команда · ${team.length}`, `m:team:${ex.id}`)]);
   if (admin) {
-    rows.push([btn('↕️ Очередь', `i:prio:${ex.id}`), btn(ex.active ? '⏸ Отключить' : '▶️ Включить', `a:exon:${ex.id}`)]);
-    rows.push([btn(ex.chat_id ? '🔗 Перепривязать чат' : '🔗 Привязать чат', `m:bind:${ex.id}`)]);
+    rows.push([btn('📈 Курс', `i:rate:${ex.id}`), btn('⚙️ Ещё', `m:exm:${ex.id}`)]);
     rows.push(back('m:exs', '⬅️ К обменникам'));
   } else {
+    if (manage) rows.push([btn('📈 Курс', `i:rate:${ex.id}`)]);
     const n = (await sv.memberExchangers(user)).length;
-    rows.push(n > 1 ? back('m:home', '⬅️ К обменникам') : [btn('🪪 Мой профиль', `m:pf:${user}`), btn('🔄 Обновить', `m:ex:${ex.id}`)]);
+    rows.push(n > 1 ? back('m:home', '⬅️ К обменникам') : [btn('🪪 Профиль', `m:pf:${user}`), btn('🔄', `m:ex:${ex.id}`)]);
   }
   return { text, markup: kb(rows) };
+}
+
+/** Редкие настройки обменника — только сотрудник сети. */
+async function scrExchangerMore(user, exId) {
+  need(isAdmin(user));
+  const ex = await byId('exchangers', exId);
+  need(ex, 'Обменник не найден.');
+  return {
+    text: `⚙️ ${b(ex.name)} · №${ex.id}\nМесто в очереди: ${ex.priority}`,
+    markup: kb([
+      [btn('↕️ Очередь', `i:prio:${ex.id}`), btn(ex.active ? '⏸ Отключить' : '▶️ Включить', `a:exon:${ex.id}`)],
+      ex.chat_id ? [btn('🔗 Перепривязать чат', `m:bind:${ex.id}`)] : null,
+      back(`m:ex:${ex.id}`),
+    ]),
+  };
 }
 
 async function scrBind(user, exId) {
@@ -627,7 +635,6 @@ export async function handleInput(msg) {
         if (!rateOk(text)) return retry(chat, d, 'Не похоже на курс.');
         const id = await sv.addExchanger(data.name, text.replace(',', '.'), user);
         await clearDialog(user);
-        await ui.html(chat, `✅ Обменник ${b(data.name)} добавлен. Дальше: привяжите чат команды, заведите получателя и пригласите руководителя.`);
         return show(chat, null, await scrExchanger(user, id)).then(() => true);
       }
       case 'payee': {
@@ -812,6 +819,7 @@ async function screen(user, name, x) {
   switch (name) {
     case 'home': return scrHome(user);
     case 'exs': return scrExchangers(user);
+    case 'exm': return scrExchangerMore(user, Number(x));
     case 'ex': return scrExchanger(user, Number(x));
     case 'bind': return scrBind(user, Number(x));
     case 'team': return scrTeam(user, Number(x));
