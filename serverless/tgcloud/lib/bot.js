@@ -72,7 +72,7 @@ async function staffWelcome(chatId, user, extra = '') {
   await menu.sendHome(chatId, user);
 }
 
-const HOW = 'Заявки приходят в чат команды: выберите счёт кнопкой, а когда клиент пришлёт чек — проверьте поступление в банке и нажмите «Деньги поступили». В меню можно менять курс, заводить получателей (ООО/ИП) и счета и приглашать коллег.';
+const HOW = 'Заявки приходят в чат команды: выберите сохранённый счёт или введите реквизиты вручную, а когда клиент пришлёт чек — проверьте поступление в банке и нажмите «Деньги поступили». В меню можно менять курс, заводить получателей (ООО/ИП) и счета и приглашать коллег.';
 
 async function roleWelcome(chatId, user, list) {
   const head = list.map(({ ex }) => `🎉 ${ui.b(`Вы в команде «${ex.name}»`)}`).join('\n');
@@ -140,6 +140,9 @@ async function onGroupMessage(msg, c) {
   const ex = await boundExchanger(msg.chat.id);
   // Посторонний чат (бот попал туда раньше или чат отвязали) — выходим
   if (!admin && !ex) return leaveForeignChat(msg.chat, msg.from);
+  if (ex && !c && msg.reply_to_message?.message_id) {
+    if (await sv.handleGroupRequisitesReply(msg, ex)) return;
+  }
   if (!c) return;
   // Панель обменника: /start, /menu, /accounts в чате команды
   if (ex && PANEL_CMDS.includes(c.cmd) && !c.args && (admin || (await sv.memberRole(ex.id, msg.from.id)))) {
@@ -249,14 +252,6 @@ async function startOrder(chatId, client, amount, bank) {
   await sv.createOrder(client, amount, bank.id);
 }
 
-const TAKE_TEXT = {
-  ok: 'Заявка ваша, реквизиты отправлены клиенту.',
-  not_member: 'Вы не в команде этого обменника.',
-  moved: 'Заявка уже передана другому обменнику.',
-  taken: 'Заявку уже взяли.',
-  bad_account: 'Этот счёт сейчас недоступен.',
-};
-
 /** Дописать итог к сообщению с кнопками и убрать кнопки. */
 async function appendVerdict(m, line) {
   const base = ui.esc(m.caption ?? m.text ?? '');
@@ -290,7 +285,11 @@ export async function onCallback(cb) {
   }
   if (kind === 'tk') {
     const r = await sv.takeOrder(id, Number(y), user, cb.message.chat.id, who);
-    return ui.answer(cb, TAKE_TEXT[r], r !== 'ok');
+    return ui.answer(cb, sv.TAKE_TEXT[r], r !== 'ok');
+  }
+  if (kind === 'tkm') {
+    const r = await sv.promptManualRequisites(id, user, cb.message.chat.id, who);
+    return ui.answer(cb, r.text, r.alert);
   }
   if (kind === 'cf') {
     const order = await byId('orders', id);

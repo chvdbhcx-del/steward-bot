@@ -75,6 +75,7 @@ export const orders = table('orders', {
   issuedPhone10: text('issued_phone10'), // снимок реквизитов на момент выдачи
   issuedBankId: integer('issued_bank_id'),
   issuedPayeeId: integer('issued_payee_id'),
+  issuedText: text('issued_text'), // произвольные реквизиты, введённые командой вручную
   statusTimes: text('status_times').notNull().default('{}'),
   createdAt: integer('created_at').notNull(),
   issuedAt: integer('issued_at'),
@@ -196,3 +197,15 @@ export const orderBanks = table('order_banks', {
   orderId: integer('order_id').notNull().unique(),
   bankId: integer('bank_id').notNull(),
 });
+
+// Запросы на ввод произвольных реквизитов ответом на сообщение бота в чате команды.
+export const reqPrompts = table('req_prompts', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: integer('chat_id').notNull(),
+  messageId: integer('message_id').notNull(),
+  orderId: integer('order_id').notNull(),
+  exchangerId: integer('exchanger_id').notNull(),
+  tgId: integer('tg_id').notNull(),
+  open: integer('open').notNull().default(1),
+  createdAt: integer('created_at').notNull(),
+}, (t) => ({ msgIdx: index('idx_req_prompts_msg').on(t.chatId, t.messageId) }));

@@ -1,8 +1,18 @@
 // Все сообщения в Telegram. Ошибки доставки логируются и не ломают логику.
 // Оформление — HTML (parse_mode: 'HTML'), всё пользовательское экранируется esc().
 import { api } from 'sdk';
-import { ADMIN_IDS, OFFER_TIMEOUT_SEC, RECEIPT_TIMEOUT_MIN } from './config.js';
+import { ADMIN_IDS, BOT_USERNAME, OFFER_TIMEOUT_SEC, RECEIPT_TIMEOUT_MIN } from './config.js';
 import { formatAmount, formatPhone } from './normalize.js';
+
+let cachedUsername = BOT_USERNAME || null;
+export async function botUsername() {
+  if (cachedUsername) return cachedUsername;
+  try {
+    const me = await api.getMe();
+    if (me && typeof me === 'object' && me.username) cachedUsername = me.username;
+  } catch (e) { console.error('getMe failed', e?.message || e); }
+  return cachedUsername;
+}
 
 export const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 export const b = (s) => `<b>${esc(s)}</b>`;
@@ -63,7 +73,7 @@ export async function toAdmins(text, extra) { for (const a of ADMIN_IDS) await h
 
 export const payeeLine = (name, inn) => `${esc(name)}${inn ? ` · ИНН ${code(inn)}` : ''}`;
 
-export function offerText(order, ex, bank = null) {
+export function offerText(order, ex, bank = null, hasAccounts = true) {
   const u = usdt(order.amount, ex.rate);
   return [
     `🆕 ${b(`Новая заявка №${order.id}`)}`,
@@ -73,13 +83,17 @@ export function offerText(order, ex, bank = null) {
     `📈 Курс: ${esc(ex.rate)} ₽/USDT${u ? ` · ≈ ${b(u + ' USDT')}` : ''}`,
     `⏳ Через ${Math.round(OFFER_TIMEOUT_SEC / 60)} мин уйдёт следующему обменнику`,
     '',
-    '👇 Выберите счёт, на который примете оплату:',
+    hasAccounts ? '👇 Выберите счёт или введите реквизиты вручную:' : '👇 Введите реквизиты для приёма оплаты:',
   ].filter((x) => x !== null).join('\n');
 }
 
-export function offer(order, ex, accounts, bank = null) {
+export async function offer(order, ex, accounts, bank = null) {
   const rows = accounts.map((a) => [btn(`💳 ${a.bank_name} ${mask(a.phone10)} · ${short(a.payee_name)}`, `tk:${order.id}:${a.id}`)]);
-  return html(ex.chat_id, offerText(order, ex, bank), { reply_markup: kb(rows) });
+  const name = await botUsername();
+  const manualRow = [btn('✍️ Ввести реквизиты', `tkm:${order.id}`)];
+  if (name) manualRow.push(urlBtn('📩 Ввести в личке', `https://t.me/${name}?start=req_${order.id}`));
+  rows.push(manualRow);
+  return html(ex.chat_id, offerText(order, ex, bank, accounts.length > 0), { reply_markup: kb(rows) });
 }
 
 const short = (s) => (String(s).length > 24 ? String(s).slice(0, 23) + '…' : String(s));
@@ -105,6 +119,29 @@ export function takenText(order, acc, who) {
   ].filter((x) => x !== null).join('\n');
 }
 
+export function takenManualText(order, reqText, who) {
+  const u = usdt(order.amount, order.rate);
+  return [
+    `✅ ${b(`Заявка №${order.id} взята`)}`,
+    '',
+    `💰 ${b(rub(order.amount))} · курс ${esc(order.rate)}${u ? ` · ≈ ${esc(u)} USDT` : ''}`,
+    `💳 Реквизиты:\n${esc(reqText)}`,
+    who ? `👤 Взял: ${esc(who)}` : null,
+    '',
+    `⏳ Ждём чек от клиента (до ${RECEIPT_TIMEOUT_MIN} мин). Чек придёт сюда.`,
+  ].filter((x) => x !== null).join('\n');
+}
+
+export const promptManualRequisites = (chatId, orderId, tgId, who, replyToId = null) =>
+  html(
+    chatId,
+    `✍️ <a href="tg://user?id=${Number(tgId)}">${esc(who || 'Сотрудник')}</a>, ответьте на это сообщение и пришлите реквизиты по ${b(`заявке №${orderId}`)} (карта, СБП, банк, получатель — любым текстом).`,
+    {
+      ...(replyToId ? { reply_parameters: { message_id: replyToId, allow_sending_without_reply: true } } : {}),
+      reply_markup: { force_reply: true, selective: true },
+    },
+  );
+
 // ---------- клиенту ----------
 
 export const requisites = (tgId, order, acc) =>
@@ -117,6 +154,15 @@ export const requisites = (tgId, order, acc) =>
     `Платите, только если банк показывает этого получателя. Потом пришлите сюда чек (PDF или скрин) в течение ${RECEIPT_TIMEOUT_MIN} мин.`,
   ].join('\n'));
 
+export const manualRequisites = (tgId, order, reqText) =>
+  html(tgId, [
+    `💳 ${b(`Заявка №${order.id} · ${formatAmount(order.amount).replace(/,00$/, '')} ₽`)}`,
+    '',
+    esc(reqText),
+    '',
+    `После оплаты пришлите сюда чек (PDF или скрин) в течение ${RECEIPT_TIMEOUT_MIN} мин.`,
+  ].join('\n'));
+
 // ---------- чек: ручная проверка командой ----------
 
 /**
@@ -126,12 +172,17 @@ export const requisites = (tgId, order, acc) =>
  */
 export function receiptCaption(d, notes = [], verdict = null) {
   const o = d.order;
+  const reqLines = o.issued_text
+    ? [`💳 Реквизиты:\n${esc(o.issued_text)}`]
+    : [
+        `💳 На счёт: ${esc(d.bankName)}, ${o.issued_phone10 ? esc(formatPhone(o.issued_phone10)) : '—'}`,
+        `🏢 Получатель: ${payeeLine(d.payeeName, d.payeeInn)}`,
+      ];
   return [
     `🧾 ${b(`Чек по заявке №${o.id}`)}`,
     '',
     `💰 Должно поступить: ${b(rub(o.amount))}`,
-    `💳 На счёт: ${esc(d.bankName)}, ${esc(formatPhone(o.issued_phone10))}`,
-    `🏢 Получатель: ${payeeLine(d.payeeName, d.payeeInn)}`,
+    ...reqLines,
     `👤 Клиент: ${esc(d.clientName)}`,
     `🕒 Реквизиты выданы в ${hhmm(o.issued_at)}`,
     ...(notes.length ? ['', ...notes.map(esc)] : []),
@@ -160,13 +211,18 @@ export const setCaption = (msg, caption, markup) =>
 export async function adminReview(d, file, reason) {
   const o = d.order;
   const markup = kb([[btn('✅ Принять', `rv:${o.id}:1`), btn('⛔ Отклонить', `rv:${o.id}:0`)]]);
+  const reqLines = o.issued_text
+    ? [`💳 Реквизиты:\n${esc(o.issued_text)}`]
+    : [
+        `💳 ${esc(d.bankName)}, ${o.issued_phone10 ? esc(formatPhone(o.issued_phone10)) : '—'}`,
+        `🏢 ${payeeLine(d.payeeName, d.payeeInn)}`,
+      ];
   const caption = [
     `🛑 ${b(`Заявка №${o.id} на проверке`)}`,
     '',
     `Причина: ${esc(reason)}`,
     `💰 ${b(rub(o.amount))} · обменник ${esc(d.exchangerName)}`,
-    `💳 ${esc(d.bankName)}, ${esc(formatPhone(o.issued_phone10))}`,
-    `🏢 ${payeeLine(d.payeeName, d.payeeInn)}`,
+    ...reqLines,
     `👤 Клиент: ${esc(d.clientName)}`,
   ].join('\n');
   for (const a of ADMIN_IDS) {

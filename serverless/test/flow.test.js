@@ -56,18 +56,24 @@ test('никто не взял — «Нет реквизитов»', async () =>
   assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('ни один обменник')).length);
 });
 
-test('получатель без ИНН (старая запись) не выдаётся', async () => {
+test('получатель без ИНН (старая запись) не выдаётся кнопкой счёта', async () => {
   await db.run('UPDATE payees SET inn = NULL WHERE id = :p', { ':p': w.p1 });
   await newOrder();
-  assert.equal(sent((c) => c.chat_id === -1001).length, 0);
-  assert.equal(sent((c) => c.chat_id === -1002).length, 1);
+  const offer = sent((c) => c.chat_id === -1001 && c.text?.includes('Новая заявка'))[0];
+  assert.ok(offer);
+  const cbs = buttons(offer).map((b) => b.callback_data).filter(Boolean);
+  assert.ok(!cbs.some((d) => d.startsWith('tk:')));
+  assert.ok(cbs.includes('tkm:1'));
 });
 
-test('обменник без активных счетов пропускается', async () => {
+test('обменник без активных счетов получает заявку с кнопкой ручного ввода', async () => {
   await db.run("UPDATE accounts SET status = 'disabled' WHERE id = :a", { ':a': w.a1 });
   await newOrder();
-  assert.equal(sent((c) => c.chat_id === -1001).length, 0);
-  assert.equal(sent((c) => c.chat_id === -1002).length, 1);
+  const offer = sent((c) => c.chat_id === -1001 && c.text?.includes('Новая заявка'))[0];
+  assert.ok(offer);
+  const cbs = buttons(offer).map((b) => b.callback_data).filter(Boolean);
+  assert.ok(!cbs.some((d) => d.startsWith('tk:')));
+  assert.ok(cbs.includes('tkm:1'));
 });
 
 async function issued(amount = 100000) {
@@ -605,28 +611,32 @@ async function freshWorldEmpty() {
   calls.length = 0;
 }
 
-test('заявка «сумма + банк»: уходит обменнику, у которого есть счёт в этом банке', async () => {
+test('заявка «сумма + банк»: приходит обменнику без счёта в этом банке с ручным вводом и по очереди со счётом', async () => {
   assert.deepEqual((await import('../tgcloud/lib/normalize.js')).parseRequest('15 000 ₽ Сбер'), { amount: 1500000, bank: 'Сбер' });
   await onMessage(msg(500, '15000\nТинькофф'));
-  // У Alpha только Сбербанк, поэтому заявка сразу у Beta со счётом в Т-Банке
-  assert.equal(sent((c) => c.chat_id === -1001 && c.text?.includes('Новая заявка')).length, 0);
-  const offer = sent((c) => c.chat_id === -1002 && c.text?.includes('Новая заявка')).at(-1);
-  assert.match(offer.text, /Клиент платит из: <b>Т-Банк<\/b>/);
+  // Alpha (приоритет 1) получает заявку с ручным вводом, без кнопки Сбербанка
+  const offer1 = sent((c) => c.chat_id === -1001 && c.text?.includes('Новая заявка')).at(-1);
+  assert.ok(offer1);
+  assert.match(offer1.text, /Клиент платит из: <b>Т-Банк<\/b>/);
+  assert.ok(!buttons(offer1).some((b) => b.callback_data?.startsWith('tk:')));
+  assert.ok(buttons(offer1).some((b) => b.callback_data === 'tkm:1'));
+  // После таймаута заявка переходит в Beta, где есть сохранённый счёт в Т-Банке
+  await age(OFFER_TIMEOUT_SEC + 1);
+  await sv.tick();
+  const offer2 = sent((c) => c.chat_id === -1002 && c.text?.includes('Новая заявка')).at(-1);
+  assert.ok(offer2);
+  assert.ok(buttons(offer2).some((b) => b.callback_data === `tk:1:${w.a2}`));
   assert.equal(await sv.takeOrder(1, w.a2, 21, -1002), 'ok');
 });
 
-test('заявка без банка: бот предлагает банки кнопками', async () => {
+test('заявка без банка: бот предлагает банки из справочника кнопками', async () => {
   await onMessage(msg(500, '15000'));
   assert.equal(await db.get('SELECT id FROM orders'), null);
   const ask = sent((c) => c.chat_id === 500 && c.text?.includes('Из какого банка')).at(-1);
   const names = buttons(ask).map((x) => x.text);
-  assert.deepEqual(names.sort(), ['Сбербанк', 'Т-Банк'].sort());
+  assert.ok(names.includes('Сбербанк') && names.includes('Т-Банк') && names.includes('Почта Банк'));
   await onMessage(msg(500, '15000\nБанк Рога и Копыта'));
   assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Не знаю банк «Банк Рога и Копыта»')).length);
-  // встроенный банк, где сейчас нет счетов: заявка не создаётся, бот предлагает другие
-  await onMessage(msg(500, '15000\nПочта'));
-  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('В банке <b>Почта Банк</b> сейчас нет реквизитов')).length);
-  assert.equal(await db.get('SELECT id FROM orders'), null);
   const sber = buttons(ask).find((x) => x.text === 'Сбербанк');
   await onCallback(cbm(500, sber.callback_data));
   const o = await order(1);
@@ -635,17 +645,19 @@ test('заявка без банка: бот предлагает банки к�
   assert.ok(sent((c) => c.chat_id === -1001 && c.text?.includes('Клиент платит из: <b>Сбербанк</b>')).length);
 });
 
-test('нет счёта в банке клиента — клиенту предлагают другой банк', async () => {
+test('банк без сохранённых счетов и обменник без чатов', async () => {
   await db.run("UPDATE accounts SET status = 'disabled' WHERE id = :a", { ':a': w.a2 });
-  await onMessage(msg(500, '15000\nТ-Банк'));
-  assert.equal(await db.get('SELECT id FROM orders'), null);
-  const ask = sent((c) => c.chat_id === 500 && c.text?.includes('В банке <b>Т-Банк</b> сейчас нет реквизитов')).at(-1);
-  assert.deepEqual(buttons(ask).map((x) => x.text), ['Сбербанк']);
-  // лимит суммы: счёт есть, но не на эту сумму — заявка создаётся и честно не находит реквизиты
-  await db.run('UPDATE accounts SET max_amount = 100000 WHERE id = :a', { ':a': w.a1 });
+  // Заявка в Почта Банк создаётся и уходит первому обменнику с ручным вводом
+  await onMessage(msg(500, '15000\nПочта'));
+  const o = await order(1);
+  assert.equal(o.status, S.awaiting);
+  assert.equal((await sv.orderBank(1)).name, 'Почта Банк');
+  const offer = sent((c) => c.chat_id === -1001 && c.text?.includes('Новая заявка')).at(-1);
+  assert.ok(offer && !buttons(offer).some((b) => b.callback_data?.startsWith('tk:')));
+  // Если все обменники отключены — свободных реквизитов нет
+  await db.run('UPDATE exchangers SET active = 0');
   await onMessage(msg(500, '15000\nСбер'));
-  assert.equal((await order(1)).status, S.noRequisites);
-  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('в банке <b>Сбербанк</b>') && c.text.includes('другой банк')).length);
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Сейчас нет свободных реквизитов')).length);
 });
 
 test('сотрудник команды сам заводит получателя ООО/ИП, сеть получает уведомление', async () => {
@@ -775,4 +787,103 @@ test('после привязки чата команда сразу видит 
   await onMessage(msg(1, `/start bind_${w.ex1}`, { id: -1009, type: 'supergroup' }));
   assert.ok(sent((c) => c.chat_id === -1009 && c.text?.includes('Чат привязан')).length);
   assert.ok(sent((c) => c.chat_id === -1009 && c.text?.includes('Реквизиты, курс и коллег')).length);
+});
+
+// ---------- произвольный ввод реквизитов командой ----------
+
+test('произвольный ввод реквизитов в чате команды ответом на сообщение бота + чек и выплата', async () => {
+  const grp = { id: -1001, type: 'supergroup' };
+  await onMessage(msg(500, '5000\nОзон'));
+  const offer = sent((c) => c.chat_id === -1001 && c.text?.includes('Новая заявка')).at(-1);
+  assert.ok(offer);
+  assert.ok(buttons(offer).some((b) => b.callback_data === 'tkm:1'));
+  assert.ok(buttons(offer).some((b) => b.url === 'https://t.me/steward_demo_bot?start=req_1'));
+
+  // Посторонний не может запросить ввод
+  await onCallback(cb(999, 'tkm:1', -1001));
+  assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text?.includes('не в команде')));
+
+  // Сотрудник команды нажимает «Ввести реквизиты»
+  await onCallback({ ...cb(11, 'tkm:1', -1001), from: { id: 11, first_name: 'Саппорт' } });
+  const prompt = sent((c) => c.chat_id === -1001 && c.reply_markup?.force_reply).at(-1);
+  const promptRow = await db.get('SELECT * FROM req_prompts ORDER BY id DESC');
+  assert.ok(prompt && prompt.text.includes('заявке №1') && promptRow);
+
+  // Посторонний не может ответить на запрос ввода
+  await onMessage(msg(999, 'левая карта', grp, { reply_to_message: { message_id: promptRow.message_id } }));
+  assert.ok(sent((c) => c.chat_id === -1001 && c.text?.includes('не в команде')).length);
+  assert.equal((await order(1)).status, S.awaiting);
+
+  // Обычное сообщение в чате (не reply на prompt) не считается реквизитами
+  await onMessage(msg(11, 'кто возьмёт?', grp));
+  assert.equal((await order(1)).status, S.awaiting);
+
+  // Слишком длинный текст отклоняется с подсказкой
+  await onMessage(msg(11, 'x'.repeat(501), grp, { reply_to_message: { message_id: promptRow.message_id } }));
+  assert.ok(sent((c) => c.chat_id === -1001 && c.text?.includes('слишком длинные')).length);
+  assert.equal((await order(1)).status, S.awaiting);
+
+  // Корректные произвольные реквизиты
+  const reqText = '2200 7001 2345 6789\nОзон Банк · Иван И.';
+  await onMessage({ ...msg(11, reqText, grp, { reply_to_message: { message_id: promptRow.message_id } }), from: { id: 11, is_bot: false, first_name: 'Саппорт' } });
+  const o = await order(1);
+  assert.equal(o.status, S.issued);
+  assert.equal(o.account_id, null);
+  assert.equal(o.issued_phone10, null);
+  assert.equal(o.issued_text, reqText);
+
+  // Клиент получил ровно эти реквизиты, в чате закрыт оффер и обновлён prompt
+  const toClient = sent((c) => c.chat_id === 500 && c.text?.includes('2200 7001 2345 6789')).at(-1);
+  assert.ok(toClient && toClient.text.includes('Озон Банк · Иван И.'));
+  assert.match(lastEdit().text, /отправлены клиенту/);
+
+  // Чек: подпись формируется без сбоя на пустом телефоне, «Не поступили» → adminReview тоже без сбоя
+  files.set('PH1', new Uint8Array([1, 2, 3]));
+  await onMessage(msg(500, undefined, undefined, { photo: [{ file_id: 'PH1', file_unique_id: 'p1', file_size: 3 }] }));
+  const card = sent((c) => c.method === 'sendPhoto' && c.chat_id === -1001).at(-1);
+  assert.match(card.caption, /2200 7001 2345 6789/);
+  await onCallback(cb(11, 'cf:1:0', -1001));
+  const rev = sent((c) => c.method === 'sendPhoto' && c.chat_id === 1).at(-1);
+  assert.match(rev.caption, /2200 7001 2345 6789/);
+  await sv.adminDecide(await order(1), 1, true);
+  assert.equal((await order(1)).status, S.accepted);
+
+  // /orders показывает заявку с произвольными реквизитами
+  await onMessage(msg(1, '/orders'));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('2200 7001 2345 6789')).length);
+});
+
+test('произвольный ввод реквизитов в личке с ботом и конкурентное взятие', async () => {
+  await onMessage(msg(500, '7000\nВТБ'));
+  // Сотрудник 11 открывает ввод в личке, сотрудник 10 тоже открывает в личке
+  await onMessage(msg(11, '/start req_1'));
+  assert.ok(sent((c) => c.chat_id === 11 && c.text?.includes('Реквизиты по заявке №1')).length);
+  await onMessage(msg(10, '/start req_1'));
+
+  // Первый отправляет реквизиты — успех
+  await onMessage(msg(11, 'Карта 5536 9138 0000 1111, Т-Банк'));
+  assert.ok(sent((c) => c.chat_id === 11 && c.text?.includes('отправлены клиенту')).length);
+  assert.equal((await order(1)).issued_text, 'Карта 5536 9138 0000 1111, Т-Банк');
+
+  // Второй пытается отправить после первого — не перезаписывает
+  await onMessage(msg(10, 'Другие реквизиты'));
+  assert.ok(sent((c) => c.chat_id === 10 && c.text?.includes('Заявку уже взяли')).length);
+  assert.equal((await order(1)).issued_text, 'Карта 5536 9138 0000 1111, Т-Банк');
+});
+
+test('просроченный ответ на prompt после передачи заявки другому обменнику', async () => {
+  const grp = { id: -1001, type: 'supergroup' };
+  await onMessage(msg(500, '3000\nСбер'));
+  await onCallback(cb(11, 'tkm:1', -1001));
+  const promptRow = await db.get('SELECT * FROM req_prompts ORDER BY id DESC');
+
+  // Истекает таймаут — заявка переходит в Beta
+  await age(OFFER_TIMEOUT_SEC + 1);
+  await sv.tick();
+  assert.ok(sent((c) => c.chat_id === -1002 && c.text?.includes('Новая заявка')).length);
+
+  // Запоздалый ответ на prompt в Alpha не выдаёт реквизиты
+  await onMessage(msg(11, 'Поздние реквизиты', grp, { reply_to_message: { message_id: promptRow.message_id } }));
+  assert.ok(sent((c) => c.chat_id === -1001 && c.text?.includes('передана другому обменнику')).length);
+  assert.equal((await order(1)).status, S.awaiting);
 });

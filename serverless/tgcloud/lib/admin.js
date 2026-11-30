@@ -162,7 +162,7 @@ export async function adminCommand(cmd, args, msg) {
         where = 'exchanger_id = :e'; params = { ':e': Number(a[1]) };
       } else if (a.length) return 'Формат: /orders [status <статус> | client <Telegram ID> | exchanger <№>]';
       const rows = await q.all(`SELECT * FROM orders WHERE ${where} ORDER BY id DESC LIMIT 50`, params);
-      return rows.map((o) => `№${o.id} ${formatAmount(o.amount)} ₽ — ${o.status}` + (o.issued_phone10 ? `, обменник №${o.exchanger_id}, ${formatPhone(o.issued_phone10)}` : '')).join('\n') || 'Заявок нет.';
+      return rows.map((o) => `№${o.id} ${formatAmount(o.amount)} ₽ — ${o.status}` + (o.issued_phone10 ? `, обменник №${o.exchanger_id}, ${formatPhone(o.issued_phone10)}` : o.issued_text ? `, обменник №${o.exchanger_id}, ${o.issued_text.replace(/\s+/g, ' ').slice(0, 32)}` : '')).join('\n') || 'Заявок нет.';
     }
     default:
       return null;

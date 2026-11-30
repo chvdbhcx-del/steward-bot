@@ -3,7 +3,8 @@
 import { q, insert, update, byId, audit, now } from './store.js';
 import { S } from './status.js';
 import { normName, formatPhone, payeeKind } from './normalize.js';
-import { checkPdf, sha256hex } from './receipt.js';
+import { checkPdf, hasAmount, findSbpOperationId, sha256hex } from './receipt.js';
+import { extractText } from './pdf.js';
 import * as ui from './ui.js';
 import { allBanks } from './banks.js';
 import { OFFER_TIMEOUT_SEC, RECEIPT_TIMEOUT_MIN, AMOUNT_TOLERANCE_KOP, RECEIPT_AUTO_HINT, INVITE_TTL_HOURS, PENDING_ROLE_TTL_HOURS, isAdmin } from './config.js';
@@ -126,15 +127,11 @@ export async function orderBank(orderId) {
   return r ? byId('banks', r.bank_id) : null;
 }
 
-/** Банки, в которые сейчас можно платить: есть выдаваемый счёт у работающего обменника. */
-export const availableBanks = () =>
-  q.all(
-    `SELECT DISTINCT b.* FROM banks b
-       JOIN accounts a ON a.bank_id = b.id AND a.status = 'active'
-       JOIN payees p ON p.id = a.payee_id AND p.active = 1
-       JOIN exchangers e ON e.id = p.exchanger_id AND e.active = 1 AND e.chat_id IS NOT NULL
-      ORDER BY b.name`,
-  );
+/** Банки, в которые сейчас можно платить: если есть хотя бы один активный обменник с чатом — все банки справочника. */
+export async function availableBanks() {
+  const ex = await q.get('SELECT 1 FROM exchangers WHERE active = 1 AND chat_id IS NOT NULL LIMIT 1');
+  return ex ? allBanks() : [];
+}
 
 /** Отправить заявку следующему по приоритету обменнику, где её ещё не было. */
 export async function routeNext(order) {
@@ -144,7 +141,6 @@ export async function routeNext(order) {
   for (const ex of exs) {
     if (tried.has(ex.id)) continue;
     const accs = await activeAccounts(ex.id, order.amount, bank?.id ?? null);
-    if (!accs.length) continue;
     const offerId = await insert('offers', { order_id: order.id, exchanger_id: ex.id, chat_id: ex.chat_id, sent_at: now(), open: 1 });
     const messageId = await ui.offer(order, ex, accs, bank);
     if (messageId) await update('offers', offerId, { message_id: messageId });
@@ -161,35 +157,44 @@ export async function routeNext(order) {
 }
 
 export const TAKE = { ok: 'ok', notMember: 'not_member', moved: 'moved', taken: 'taken', badAccount: 'bad_account' };
+export const TAKE_TEXT = {
+  ok: 'Заявка ваша, реквизиты отправлены клиенту.',
+  not_member: 'Вы не в команде этого обменника.',
+  moved: 'Заявка уже передана другому обменнику.',
+  taken: 'Заявку уже взяли.',
+  bad_account: 'Этот счёт сейчас недоступен.',
+};
+export const MAX_MANUAL_REQUISITES_LEN = 500;
 
-export async function takeOrder(orderId, accountId, tgId, chatId, who = null) {
+async function checkOfferForMember(orderId, chatId, tgId) {
   const offer = await q.get('SELECT * FROM offers WHERE order_id = :o AND chat_id = :c ORDER BY id DESC', { ':o': orderId, ':c': chatId });
-  if (!offer) return TAKE.moved;
-  if (!(await memberRole(offer.exchanger_id, tgId))) return TAKE.notMember;
+  if (!offer) return { err: TAKE.moved };
+  if (!(await memberRole(offer.exchanger_id, tgId))) return { err: TAKE.notMember };
   if (!offer.open) {
     const o = await byId('orders', orderId);
-    return o.status === S.awaiting ? TAKE.moved : TAKE.taken;
+    return { err: o?.status === S.awaiting ? TAKE.moved : TAKE.taken };
   }
-  const acc = await q.get(
-    `SELECT a.*, b.name AS bank_name, p.receipt_name AS payee_name, p.inn AS payee_inn, p.exchanger_id
-       FROM accounts a JOIN payees p ON p.id = a.payee_id JOIN banks b ON b.id = a.bank_id WHERE a.id = :a`,
-    { ':a': accountId },
-  );
-  if (!acc || acc.exchanger_id !== offer.exchanger_id || acc.status !== 'active') return TAKE.badAccount;
-  const want = await orderBank(orderId);
-  if (want && acc.bank_id !== want.id) return TAKE.badAccount;
+  return { offer };
+}
+
+async function commitTake(offer, tgId, fields, { offerText, sendClient, auditData }) {
+  const orderId = offer.order_id;
   const ex = await byId('exchangers', offer.exchanger_id);
   const order0 = await byId('orders', orderId);
   const t = now();
   const times = JSON.parse(order0.status_times || '{}');
   times[S.issued] = t;
-  // Атомарно: заявку получает только первый нажавший
+  // Атомарно: заявку получает только первый нажавший / ответивший
   const res = await q.run(
     `UPDATE orders SET status = :s, exchanger_id = :e, account_id = :a, support_tg_id = :u, rate = :r,
-            issued_phone10 = :ph, issued_bank_id = :b, issued_payee_id = :p, issued_at = :t, status_times = :st
+            issued_phone10 = :ph, issued_bank_id = :b, issued_payee_id = :p, issued_text = :it,
+            issued_at = :t, status_times = :st
       WHERE id = :o AND status = :aw`,
-    { ':s': S.issued, ':e': ex.id, ':a': acc.id, ':u': tgId, ':r': ex.rate, ':ph': acc.phone10, ':b': acc.bank_id,
-      ':p': acc.payee_id, ':t': t, ':st': JSON.stringify(times), ':o': orderId, ':aw': S.awaiting },
+    {
+      ':s': S.issued, ':e': ex.id, ':a': fields.accountId ?? null, ':u': tgId, ':r': ex.rate,
+      ':ph': fields.phone10 ?? null, ':b': fields.bankId ?? null, ':p': fields.payeeId ?? null,
+      ':it': fields.issuedText ?? null, ':t': t, ':st': JSON.stringify(times), ':o': orderId, ':aw': S.awaiting,
+    },
   );
   if (res.rowsAffected !== 1) return TAKE.taken;
   const order = await byId('orders', orderId);
@@ -198,11 +203,117 @@ export async function takeOrder(orderId, accountId, tgId, chatId, who = null) {
     await update('offers', o.id, { open: 0 });
     if (o.id !== offer.id) await ui.closeOffer(o, ui.passedText(order, 'Заявку взял другой обменник.'));
   }
-  await ui.closeOffer(offer, ui.takenText(order, acc, who));
-  await audit(tgId, 'order_taken', 'order', orderId, { exchanger_id: ex.id, account_id: acc.id, rate: ex.rate });
+  await q.run('UPDATE req_prompts SET open = 0 WHERE order_id = :o AND open = 1', { ':o': orderId });
+  await ui.closeOffer(offer, offerText(order));
+  await audit(tgId, 'order_taken', 'order', orderId, { exchanger_id: ex.id, rate: ex.rate, ...auditData });
   const client = await byId('clients', order.client_id);
-  await ui.requisites(client.tg_id, order, acc);
+  await sendClient(client, order);
   return TAKE.ok;
+}
+
+export async function takeOrder(orderId, accountId, tgId, chatId, who = null) {
+  const chk = await checkOfferForMember(orderId, chatId, tgId);
+  if (chk.err) return chk.err;
+  const { offer } = chk;
+  const acc = await q.get(
+    `SELECT a.*, b.name AS bank_name, p.receipt_name AS payee_name, p.inn AS payee_inn, p.exchanger_id
+       FROM accounts a JOIN payees p ON p.id = a.payee_id JOIN banks b ON b.id = a.bank_id WHERE a.id = :a`,
+    { ':a': accountId },
+  );
+  if (!acc || acc.exchanger_id !== offer.exchanger_id || acc.status !== 'active') return TAKE.badAccount;
+  const want = await orderBank(orderId);
+  if (want && acc.bank_id !== want.id) return TAKE.badAccount;
+  return commitTake(
+    offer,
+    tgId,
+    { accountId: acc.id, phone10: acc.phone10, bankId: acc.bank_id, payeeId: acc.payee_id },
+    {
+      offerText: (order) => ui.takenText(order, acc, who),
+      sendClient: (client, order) => ui.requisites(client.tg_id, order, acc),
+      auditData: { account_id: acc.id },
+    },
+  );
+}
+
+/** Выдать клиенту произвольные реквизиты, введённые командой вручную. */
+export async function takeOrderManual(orderId, rawText, tgId, chatId, who = null) {
+  const reqText = String(rawText ?? '').trim();
+  if (!reqText || reqText.length > MAX_MANUAL_REQUISITES_LEN) return TAKE.badAccount;
+  const chk = await checkOfferForMember(orderId, chatId, tgId);
+  if (chk.err) return chk.err;
+  return commitTake(
+    chk.offer,
+    tgId,
+    { issuedText: reqText },
+    {
+      offerText: (order) => ui.takenManualText(order, reqText, who),
+      sendClient: (client, order) => ui.manualRequisites(client.tg_id, order, reqText),
+      auditData: { manual: true },
+    },
+  );
+}
+
+/** Кнопка «Ввести реквизиты» в чате команды: просит ответить на сообщение бота. */
+export async function promptManualRequisites(orderId, tgId, chatId, who = null) {
+  const chk = await checkOfferForMember(orderId, chatId, tgId);
+  if (chk.err) return { text: TAKE_TEXT[chk.err], alert: true };
+  const { offer } = chk;
+  const msgId = await ui.promptManualRequisites(chatId, orderId, tgId, who, offer.message_id);
+  if (msgId) {
+    await insert('req_prompts', {
+      chat_id: chatId,
+      message_id: msgId,
+      order_id: orderId,
+      exchanger_id: offer.exchanger_id,
+      tg_id: tgId,
+      open: 1,
+      created_at: now(),
+    });
+  }
+  return { text: 'Ответьте на сообщение бота в чате и пришлите реквизиты.', alert: false };
+}
+
+/** Обработка ответа (Reply) сотрудника команды на запрос ввода реквизитов в чате. */
+export async function handleGroupRequisitesReply(msg, ex) {
+  const replyId = msg.reply_to_message?.message_id;
+  if (!replyId) return false;
+  const prompt = await q.get(
+    'SELECT * FROM req_prompts WHERE chat_id = :c AND message_id = :m ORDER BY id DESC',
+    { ':c': msg.chat.id, ':m': replyId },
+  );
+  if (!prompt) return false;
+
+  const replyOpts = { reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true } };
+  if (!(await memberRole(ex.id, msg.from.id))) {
+    await ui.html(msg.chat.id, `⛔ ${TAKE_TEXT.not_member}`, replyOpts);
+    return true;
+  }
+  if (!prompt.open) {
+    const o = await byId('orders', prompt.order_id);
+    const reason = o?.status === S.awaiting ? TAKE_TEXT.moved : TAKE_TEXT.taken;
+    await ui.html(msg.chat.id, `⚠️ ${reason}`, replyOpts);
+    return true;
+  }
+
+  const text = String(msg.text || '').trim();
+  if (!text) {
+    await ui.html(msg.chat.id, '⚠️ Пришлите реквизиты текстом в ответ на сообщение бота.', replyOpts);
+    return true;
+  }
+  if (text.length > MAX_MANUAL_REQUISITES_LEN) {
+    await ui.html(msg.chat.id, `⚠️ Реквизиты слишком длинные (максимум ${MAX_MANUAL_REQUISITES_LEN} символов). Пришлите короче.`, replyOpts);
+    return true;
+  }
+
+  const who = displayName(msg.from);
+  const r = await takeOrderManual(prompt.order_id, text, msg.from.id, msg.chat.id, who);
+  if (r === TAKE.ok) {
+    await ui.edit(msg.chat.id, prompt.message_id, `✅ Реквизиты по ${ui.b(`заявке №${prompt.order_id}`)} отправлены клиенту (${ui.esc(who)}).`);
+  } else {
+    await q.run('UPDATE req_prompts SET open = 0 WHERE id = :id', { ':id': prompt.id });
+    await ui.html(msg.chat.id, `⚠️ ${TAKE_TEXT[r] || 'Не удалось выдать реквизиты.'}`, replyOpts);
+  }
+  return true;
 }
 
 /**
@@ -215,6 +326,7 @@ export async function tick(t = now()) {
     // Закрываем атомарно, чтобы два параллельных обновления не передали заявку дважды
     const r = await q.run('UPDATE offers SET open = 0 WHERE id = :id AND open = 1', { ':id': offer.id });
     if (r.rowsAffected !== 1) continue;
+    await q.run('UPDATE req_prompts SET open = 0 WHERE order_id = :o AND exchanger_id = :e AND open = 1', { ':o': offer.order_id, ':e': offer.exchanger_id });
     const order = await byId('orders', offer.order_id);
     if (order.status !== S.awaiting) continue;
     await ui.closeOffer(offer, ui.passedText(order, 'Никто не взял вовремя, заявка передана дальше.'));
@@ -258,6 +370,19 @@ export async function orderDetails(order) {
 
 /** Подсказка автоматического разбора PDF (по умолчанию выключена). */
 function autoHint(bytes, d) {
+  if (d.order.issued_text) {
+    const text = extractText(bytes);
+    if (!text || text.trim().length < 20) {
+      return { text: '', checks: { readable: false, ok: false, problems: ['в PDF нет текстового слоя'], sbpOperationId: null }, note: '🤖 Подсказка: в PDF нет текста, разбор невозможен.' };
+    }
+    const amountOk = hasAmount(text, d.order.amount, AMOUNT_TOLERANCE_KOP);
+    const sbpOperationId = findSbpOperationId(text);
+    return {
+      text,
+      checks: { readable: true, ok: amountOk, amount: amountOk, sbpOperationId, problems: amountOk ? [] : ['сумма не найдена'] },
+      note: amountOk ? '🤖 Подсказка: сумма в PDF найдена.' : '🤖 Подсказка: сумма не найдена.',
+    };
+  }
   const r = checkPdf(bytes, {
     amount: d.order.amount,
     phone10: d.order.issued_phone10,

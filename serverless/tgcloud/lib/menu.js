@@ -5,10 +5,10 @@
 import { api } from 'sdk';
 import { q, byId, insert, now, audit } from './store.js';
 import { S } from './status.js';
-import { isAdmin, BOT_USERNAME, INVITE_TTL_HOURS, PENDING_ROLE_TTL_HOURS } from './config.js';
+import { isAdmin, INVITE_TTL_HOURS, PENDING_ROLE_TTL_HOURS } from './config.js';
 import { formatAmount, formatPhone, phone10, payeeKind, legalForm, parseAmount } from './normalize.js';
 import * as sv from './services.js';
-import { esc, b, code, kb, btn, urlBtn } from './ui.js';
+import { esc, b, code, kb, btn, urlBtn, botUsername } from './ui.js';
 import * as ui from './ui.js';
 import { allBanks } from './banks.js';
 
@@ -23,16 +23,6 @@ const short = (s, n = 22) => (String(s).length > n ? String(s).slice(0, n - 1) +
 const rateOk = (s) => /^\d+([.,]\d+)?$/.test(s || '') && Number(s.replace(',', '.')) > 0;
 const todayStart = () => Math.floor(Date.now() / 86400000) * 86400;
 const ROLE_ICON = { member: '👤', lead: '👤', support: '👤' };
-
-let cachedUsername = BOT_USERNAME || null;
-async function botUsername() {
-  if (cachedUsername) return cachedUsername;
-  try {
-    const me = await api.getMe();
-    if (me && typeof me === 'object' && me.username) cachedUsername = me.username;
-  } catch (e) { console.error('getMe failed', e?.message || e); }
-  return cachedUsername;
-}
 
 class Denied extends Error {}
 const need = (ok, text = 'Нет доступа.') => { if (!ok) throw new Denied(text); };
@@ -542,6 +532,7 @@ const PROMPTS = {
   payee_inn: 'Теперь ИНН получателя: 10 цифр для юрлица, 12 для ИП.',
   accadd: 'Пришлите номер телефона для СБП. Например: +7 912 345-67-89',
   accedit: 'Пришлите новый номер телефона для СБП. Например: +7 912 345-67-89',
+  order_req: 'Пришлите реквизиты для клиента любым текстом (номер карты, СБП, банк, получатель, комментарий).',
   wal: 'Пришлите адрес кошелька USDT для выплат.\nTRC20 (TRON) начинается с T, ERC20 и BEP20 — с 0x.',
   walname: 'Как назвать кошелёк? До 32 символов, например: Binance, Основной, Trust Wallet.',
   po: 'Пришлите сумму USDT и, если есть, хеш транзакции через пробел. Например:\n157.07 0x3f2a…',
@@ -655,6 +646,19 @@ export async function handleInput(msg) {
         if (!p10) return retry(chat, d, 'Не понял номер. Нужен мобильный номер РФ.');
         await saveDialog(user, `${d.kind}_bank`, { ...data, phone: p10 }, null);
         await bankPicker(chat, null, `Телефон ${formatPhone(p10)}`);
+        return true;
+      }
+      case 'order_req': {
+        if (text.length > sv.MAX_MANUAL_REQUISITES_LEN) {
+          return retry(chat, d, `Реквизиты слишком длинные (максимум ${sv.MAX_MANUAL_REQUISITES_LEN} символов). Пришлите короче.`);
+        }
+        const r = await sv.takeOrderManual(data.order, text, user, data.chat, sv.displayName(msg.from));
+        await clearDialog(user);
+        if (r === sv.TAKE.ok) {
+          await ui.html(chat, `✅ Реквизиты по ${b(`заявке №${data.order}`)} отправлены клиенту.`);
+        } else {
+          await ui.html(chat, `⚠️ ${esc(sv.TAKE_TEXT[r] || 'Не удалось выдать реквизиты.')}`);
+        }
         return true;
       }
       case 'wal': {
@@ -897,7 +901,7 @@ export async function groupPanel(chatId, ex) {
   const accs = await q.get("SELECT COUNT(*) AS n FROM accounts a JOIN payees p ON p.id = a.payee_id WHERE p.exchanger_id = :e AND p.active = 1 AND a.status = 'active'", { ':e': ex.id });
   const text = [
     `🏪 ${b(ex.name)} · ${b(ex.rate)} ₽/USDT`,
-    accs.n ? `💳 Выдаётся счетов: ${accs.n}` : '⚠️ Реквизитов пока нет — заявки сюда не придут',
+    accs.n ? `💳 Выдаётся сохранённых счетов: ${accs.n} (также можно вводить вручную)` : '💳 Сохранённых счетов нет — реквизиты можно вводить вручную по каждой заявке',
     '',
     'Реквизиты, курс и коллег настраивают в личке с ботом — кнопка откроет нужный экран.',
   ].join('\n');
@@ -909,8 +913,40 @@ export async function groupPanel(chatId, ex) {
 }
 
 const DEEP = { accs: 'accs', team: 'team', ex: 'ex' };
-/** Открыть экран по ссылке из чата команды: /start accs_1. true, если ссылка распознана. */
+/** Открыть экран по ссылке из чата команды: /start accs_1 или ввод реквизитов /start req_1. true, если ссылка распознана. */
 export async function openDeepLink(chatId, user, arg) {
+  const req = /^req_(\d+)$/.exec(arg || '');
+  if (req) {
+    const orderId = Number(req[1]);
+    const offer = await q.get(
+      `SELECT o.* FROM offers o
+         JOIN team_members m ON m.exchanger_id = o.exchanger_id
+        WHERE o.order_id = :ord AND o.open = 1 AND m.tg_id = :u
+        ORDER BY o.id DESC`,
+      { ':ord': orderId, ':u': user },
+    );
+    const order = await byId('orders', orderId);
+    if (!offer || !order || order.status !== S.awaiting) {
+      const msg = order && order.status !== S.awaiting
+        ? `⚠️ Заявка №${orderId} уже взята или закрыта.`
+        : `⚠️ Заявка №${orderId} недоступна для вашей команды или уже передана дальше.`;
+      await ui.html(chatId, msg);
+      return true;
+    }
+    const bank = await sv.orderBank(order.id);
+    await saveDialog(user, 'order_req', { order: order.id, chat: offer.chat_id }, null);
+    await ui.html(
+      chatId,
+      [
+        `✍️ ${b(`Реквизиты по заявке №${order.id}`)}`,
+        `💰 Сумма: ${b(ui.rub(order.amount))}${bank ? ` · ${esc(bank.name)}` : ''}`,
+        '',
+        esc(PROMPTS.order_req),
+      ].join('\n'),
+      { reply_markup: kb([[btn('✖ Отмена', 'x')]]) },
+    );
+    return true;
+  }
   const m = /^(accs|team|ex)_(\d+)$/.exec(arg || '');
   if (!m) return false;
   try {
