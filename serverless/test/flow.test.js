@@ -321,7 +321,11 @@ test('сотрудник другой команды не видит чужие 
   assert.ok(calls.filter((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.').length >= 2);
 });
 
+<<<<<<< HEAD
 test('экраны заявок и клиентов открываются', async () => {
+=======
+test('экраны заявок, банков и клиентов открываются', async () => {
+>>>>>>> 7d4cdcf02d505a018e3c0395b55c25c15dc314f1
   await issued();
   for (const f of ['today', 'review', 'team', 'open']) {
     await onCallback(cbm(1, `m:ord:${f}`));
@@ -329,6 +333,11 @@ test('экраны заявок и клиентов открываются', asy
   }
   await onCallback(cbm(1, 'm:ord:open'));
   assert.match(lastEdit().text, /№\d+ · 1 000,00 ₽ · Реквизиты выданы · Alpha/);
+<<<<<<< HEAD
+=======
+  await onCallback(cbm(1, 'm:banks'));
+  assert.match(lastEdit().text, /Сбербанк/);
+>>>>>>> 7d4cdcf02d505a018e3c0395b55c25c15dc314f1
   await onCallback(cbm(1, 'm:cl'));
   assert.match(lastEdit().text, /Всего: 1/);
 });
@@ -621,12 +630,17 @@ test('заявка без банка: бот предлагает банки к�
   const ask = sent((c) => c.chat_id === 500 && c.text?.includes('Из какого банка')).at(-1);
   const names = buttons(ask).map((x) => x.text);
   assert.deepEqual(names.sort(), ['Сбербанк', 'Т-Банк'].sort());
+<<<<<<< HEAD
   await onMessage(msg(500, '15000\nБанк Рога и Копыта'));
   assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Не знаю банк «Банк Рога и Копыта»')).length);
   // встроенный банк, где сейчас нет счетов: заявка не создаётся, бот предлагает другие
   await onMessage(msg(500, '15000\nПочта'));
   assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('В банке <b>Почта Банк</b> сейчас нет реквизитов')).length);
   assert.equal(await db.get('SELECT id FROM orders'), null);
+=======
+  await onMessage(msg(500, '15000\nПочта Банк'));
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Не знаю банк «Почта Банк»')).length);
+>>>>>>> 7d4cdcf02d505a018e3c0395b55c25c15dc314f1
   const sber = buttons(ask).find((x) => x.text === 'Сбербанк');
   await onCallback(cbm(500, sber.callback_data));
   const o = await order(1);
@@ -638,6 +652,7 @@ test('заявка без банка: бот предлагает банки к�
 test('нет счёта в банке клиента — клиенту предлагают другой банк', async () => {
   await db.run("UPDATE accounts SET status = 'disabled' WHERE id = :a", { ':a': w.a2 });
   await onMessage(msg(500, '15000\nТ-Банк'));
+<<<<<<< HEAD
   assert.equal(await db.get('SELECT id FROM orders'), null);
   const ask = sent((c) => c.chat_id === 500 && c.text?.includes('В банке <b>Т-Банк</b> сейчас нет реквизитов')).at(-1);
   assert.deepEqual(buttons(ask).map((x) => x.text), ['Сбербанк']);
@@ -646,6 +661,10 @@ test('нет счёта в банке клиента — клиенту пред
   await onMessage(msg(500, '15000\nСбер'));
   assert.equal((await order(1)).status, S.noRequisites);
   assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('в банке <b>Сбербанк</b>') && c.text.includes('другой банк')).length);
+=======
+  assert.equal((await order(1)).status, S.noRequisites);
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('в банке <b>Т-Банк</b>') && c.text.includes('другой банк')).length);
+>>>>>>> 7d4cdcf02d505a018e3c0395b55c25c15dc314f1
 });
 
 test('сотрудник команды сам заводит получателя ООО/ИП, сеть получает уведомление', async () => {
@@ -713,6 +732,7 @@ test('профиль клиента у сети: имя — ссылка в Tele
   await onCallback(cbm(1, 'm:pf:500'));
   assert.ok(buttons(lastEdit()).some((x) => x.url === 'https://t.me/maria_k' && x.text.includes('Написать')));
 });
+<<<<<<< HEAD
 
 test('встроенный справочник банков: синонимы и выбор банка кнопкой при вводе счёта', async () => {
   for (const [raw, name] of [['сбер', 'Сбербанк'], ['Тинькофф', 'Т-Банк'], ['альфа', 'Альфа-Банк'], ['ВТБ', 'ВТБ'], ['Райф', 'Райффайзенбанк'], ['озон', 'Озон Банк']]) {
@@ -730,3 +750,5 @@ test('встроенный справочник банков: синонимы �
   await onCallback(cbm(1, 'm:home'));
   assert.ok(!buttons(lastEdit()).some((x) => x.text.includes('Банки')));
 });
+=======
+>>>>>>> 7d4cdcf02d505a018e3c0395b55c25c15dc314f1

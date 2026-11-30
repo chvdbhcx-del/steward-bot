@@ -10,7 +10,10 @@ import { formatAmount, formatPhone, phone10, payeeKind, legalForm, parseAmount }
 import * as sv from './services.js';
 import { esc, b, code, kb, btn, urlBtn } from './ui.js';
 import * as ui from './ui.js';
+<<<<<<< HEAD
 import { allBanks } from './banks.js';
+=======
+>>>>>>> 7d4cdcf02d505a018e3c0395b55c25c15dc314f1
 
 const back = (data, text = '⬅️ Назад') => [btn(text, data)];
 const home = () => [btn('🏠 Главное меню', 'm:home')];
@@ -59,8 +62,13 @@ async function scrHome(user) {
       markup: kb([
         [btn('🏪 Обменники', 'm:exs'), btn('📋 Заявки', 'm:ord:today')],
         ...(unpaid ? [[btn(`💸 К выплате (${unpaid})`, 'm:ord:payout')]] : []),
+<<<<<<< HEAD
         [btn('👤 Клиенты', 'm:cl'), btn('🔎 Найти пользователя', 'i:find')],
         [btn('🪪 Мой профиль', `m:pf:${user}`)],
+=======
+        [btn('🏦 Банки', 'm:banks'), btn('👤 Клиенты', 'm:cl')],
+        [btn('🔎 Найти пользователя', 'i:find'), btn('🪪 Мой профиль', `m:pf:${user}`)],
+>>>>>>> 7d4cdcf02d505a018e3c0395b55c25c15dc314f1
         [btn('🔄 Обновить', 'm:home')],
       ]),
     };
@@ -302,6 +310,29 @@ async function scrPayee(user, payeeId) {
   };
 }
 
+<<<<<<< HEAD
+=======
+async function scrBanks(user) {
+  need(isAdmin(user));
+  const banks = await q.all('SELECT * FROM banks ORDER BY name');
+  const lines = [`🏦 ${b('Банки')}`, ''];
+  for (const bk of banks) {
+    const syn = JSON.parse(bk.synonyms || '[]');
+    lines.push(`• ${b(bk.name)}${syn.length ? ` — ${esc(syn.join(', '))}` : ''}`);
+  }
+  if (!banks.length) lines.push('Банков пока нет.');
+  lines.push('', 'Синонимы — как банк могут назвать руководители команд при вводе счёта.');
+  return {
+    text: lines.join('\n'),
+    markup: kb([
+      ...rows2(banks.map((bk) => btn(`✏️ ${short(bk.name, 16)}`, `i:banksyn:${bk.id}`))),
+      [btn('➕ Добавить банк', 'i:banknew')],
+      home(),
+    ]),
+  };
+}
+
+>>>>>>> 7d4cdcf02d505a018e3c0395b55c25c15dc314f1
 const ORDER_FILTERS = {
   today: { title: 'Сегодня', where: 'o.created_at >= :t', params: () => ({ ':t': todayStart() }) },
   review: { title: 'Ждут вас', where: 'o.status = :s', params: () => ({ ':s': S.adminReview }) },
@@ -534,6 +565,11 @@ const PROMPTS = {
   payee_inn: 'Теперь ИНН получателя: 10 цифр для юрлица, 12 для ИП.',
   accadd: 'Пришлите номер телефона для СБП. Например: +7 912 345-67-89',
   accedit: 'Пришлите новый номер телефона для СБП. Например: +7 912 345-67-89',
+<<<<<<< HEAD
+=======
+  banknew: 'Пришлите название банка. Синонимы можно добавить через «|», например:\nСбербанк | Сбер, СберБанк Онлайн',
+  banksyn: 'Пришлите синонимы через запятую, например: Сбер, СберБанк Онлайн',
+>>>>>>> 7d4cdcf02d505a018e3c0395b55c25c15dc314f1
   wal: 'Пришлите адрес кошелька USDT для выплат.\nTRC20 (TRON) начинается с T, ERC20 и BEP20 — с 0x.',
   walname: 'Как назвать кошелёк? До 32 символов, например: Binance, Основной, Trust Wallet.',
   po: 'Пришлите сумму USDT и, если есть, хеш транзакции через пробел. Например:\n157.07 0x3f2a…',
@@ -547,7 +583,11 @@ async function startInput(cb, kind, data) {
   const user = cb.from.id;
   // Проверка прав до запроса ввода
   if (['rate', 'mbr', 'payee'].includes(kind)) need(await sv.canManage(user, data.ex));
+<<<<<<< HEAD
   if (['prio', 'exnew', 'cloff', 'clon', 'mbrl', 'find', 'po'].includes(kind)) need(isAdmin(user));
+=======
+  if (['prio', 'exnew', 'banknew', 'banksyn', 'cloff', 'clon', 'mbrl', 'find', 'po'].includes(kind)) need(isAdmin(user));
+>>>>>>> 7d4cdcf02d505a018e3c0395b55c25c15dc314f1
   if (kind === 'accadd') { const p = await byId('payees', data.payee); need(p && (await sv.canManage(user, p.exchanger_id))); }
   if (kind === 'accedit') { const a = await sv.accountWithNames(data.acc); need(a && (await sv.canManage(user, a.exchanger_id))); }
   if (kind === 'wal' || kind === 'walname') need(await q.get('SELECT id FROM clients WHERE tg_id = :t AND active = 1', { ':t': user }));
@@ -583,7 +623,12 @@ const retry = async (chatId, d, problem) => {
 };
 
 async function bankPicker(chatId, messageId, title) {
+<<<<<<< HEAD
   const banks = await allBanks();
+=======
+  const banks = await q.all('SELECT * FROM banks ORDER BY name');
+  if (!banks.length) return show(chatId, messageId, { text: '⚠️ В справочнике нет банков. Попросите сотрудника сети добавить банк.', markup: kb([home()]) });
+>>>>>>> 7d4cdcf02d505a018e3c0395b55c25c15dc314f1
   return show(chatId, null, {
     text: `🏦 ${esc(title)}\n\nВыберите банк:`,
     markup: kb([...rows2(banks.map((bk) => btn(bk.name, `bk:${bk.id}`))), [btn('✖ Отмена', 'x')]]),
@@ -650,6 +695,25 @@ export async function handleInput(msg) {
         await bankPicker(chat, null, `Телефон ${formatPhone(p10)}`);
         return true;
       }
+<<<<<<< HEAD
+=======
+      case 'banknew': {
+        const [name, syn = ''] = text.split('|').map((x) => x.trim());
+        if (!name) return retry(chat, d, 'Нужно название.');
+        if (await q.get('SELECT id FROM banks WHERE name = :n', { ':n': name })) return retry(chat, d, 'Такой банк уже есть.');
+        const id = await insert('banks', { name, synonyms: JSON.stringify(syn.split(',').map((x) => x.trim()).filter(Boolean)) });
+        await audit(user, 'bank_added', 'bank', id, { name });
+        await clearDialog(user);
+        return show(chat, null, await scrBanks(user)).then(() => true);
+      }
+      case 'banksyn': {
+        const list = text.split(',').map((x) => x.trim()).filter(Boolean);
+        await q.run('UPDATE banks SET synonyms = :s WHERE id = :id', { ':s': JSON.stringify(list), ':id': data.bank });
+        await audit(user, 'bank_synonyms', 'bank', data.bank, { new: list });
+        await clearDialog(user);
+        return show(chat, null, await scrBanks(user)).then(() => true);
+      }
+>>>>>>> 7d4cdcf02d505a018e3c0395b55c25c15dc314f1
       case 'wal': {
         const client = await q.get('SELECT * FROM clients WHERE tg_id = :t AND active = 1', { ':t': user });
         need(client);
@@ -819,6 +883,10 @@ async function screen(user, name, x) {
     case 'accs': return scrAccounts(user, Number(x));
     case 'ac': return scrAccount(user, Number(x));
     case 'py': return scrPayee(user, Number(x));
+<<<<<<< HEAD
+=======
+    case 'banks': return scrBanks(user);
+>>>>>>> 7d4cdcf02d505a018e3c0395b55c25c15dc314f1
     case 'ord': return scrOrders(user, x);
     case 'cl': return scrClients(user);
     case 'pf': return scrProfile(user, Number(x));
@@ -834,7 +902,11 @@ async function screen(user, name, x) {
   }
 }
 
+<<<<<<< HEAD
 const INPUT_KEYS = { po: 'order', mbr: 'ex', mbrl: 'ex', rate: 'ex', prio: 'ex', payee: 'ex', accadd: 'payee', accedit: 'acc' };
+=======
+const INPUT_KEYS = { po: 'order', mbr: 'ex', mbrl: 'ex', rate: 'ex', prio: 'ex', payee: 'ex', accadd: 'payee', accedit: 'acc', banksyn: 'bank' };
+>>>>>>> 7d4cdcf02d505a018e3c0395b55c25c15dc314f1
 
 /** Кнопки меню: m:… (экран), a:… (действие), i:… (ввод), bk:… (банк), x (отмена). */
 export async function onMenuCallback(cb, parts) {
