@@ -748,3 +748,31 @@ test('карточка обменника короткая, редкие нас�
   await onCallback(cbm(10, `m:exm:${w.ex1}`));
   assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.'));
 });
+
+test('чат команды: /start показывает панель, кнопки ведут в личку на экран реквизитов', async () => {
+  const grp = { id: -1001, type: 'supergroup' };
+  await onMessage(msg(11, '/start@steward_demo_bot', grp));
+  const panel = sent((c) => c.chat_id === -1001 && c.text?.includes('Alpha')).at(-1);
+  assert.ok(panel, 'панели нет');
+  const urls = buttons(panel).map((x) => x.url);
+  assert.ok(urls.includes(`https://t.me/steward_demo_bot?start=accs_${w.ex1}`));
+  // посторонний в чате команды панель не получает
+  const n = calls.length;
+  await onMessage(msg(999, '/menu', grp));
+  assert.equal(calls.slice(n).filter((c) => c.method === 'sendMessage').length, 0);
+  // кнопка открывает экран счетов в личке, там «➕ Получатель» и «➕ Счёт»
+  await onMessage(msg(11, `/start accs_${w.ex1}`));
+  const scr = sent((c) => c.chat_id === 11 && c.text?.includes('Счета «Alpha»')).at(-1);
+  assert.ok(buttons(scr).some((x) => x.callback_data === `i:payee:${w.ex1}`));
+  assert.ok(buttons(scr).some((x) => x.callback_data === `i:accadd:${w.p1}`));
+  // чужой обменник по ссылке не открывается
+  await onMessage(msg(11, `/start accs_${w.ex2}`));
+  assert.ok(sent((c) => c.chat_id === 11 && c.text?.startsWith('⛔')).length);
+});
+
+test('после привязки чата команда сразу видит панель', async () => {
+  await db.run('UPDATE exchangers SET chat_id = NULL WHERE id = :e', { ':e': w.ex1 });
+  await onMessage(msg(1, `/start bind_${w.ex1}`, { id: -1009, type: 'supergroup' }));
+  assert.ok(sent((c) => c.chat_id === -1009 && c.text?.includes('Чат привязан')).length);
+  assert.ok(sent((c) => c.chat_id === -1009 && c.text?.includes('Реквизиты, курс и коллег')).length);
+});

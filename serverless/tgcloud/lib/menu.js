@@ -888,6 +888,40 @@ export async function onMenuCallback(cb, parts) {
 }
 
 /** Отправить главное меню новым сообщением. Возвращает false, если меню нет (клиент). */
+/**
+ * Панель обменника в чате команды. Ввод реквизитов (имя получателя, ИНН,
+ * телефон) идёт в личке с ботом — кнопки открывают нужный экран там.
+ */
+export async function groupPanel(chatId, ex) {
+  const name = await botUsername();
+  const accs = await q.get("SELECT COUNT(*) AS n FROM accounts a JOIN payees p ON p.id = a.payee_id WHERE p.exchanger_id = :e AND p.active = 1 AND a.status = 'active'", { ':e': ex.id });
+  const text = [
+    `🏪 ${b(ex.name)} · ${b(ex.rate)} ₽/USDT`,
+    accs.n ? `💳 Выдаётся счетов: ${accs.n}` : '⚠️ Реквизитов пока нет — заявки сюда не придут',
+    '',
+    'Реквизиты, курс и коллег настраивают в личке с ботом — кнопка откроет нужный экран.',
+  ].join('\n');
+  const link = (p) => `https://t.me/${name}?start=${p}_${ex.id}`;
+  const markup = name
+    ? kb([[urlBtn('💳 Реквизиты', link('accs')), urlBtn('👥 Команда', link('team'))], [urlBtn('📈 Курс и настройки', link('ex'))]])
+    : kb([]);
+  await ui.html(chatId, text, { reply_markup: markup });
+}
+
+const DEEP = { accs: 'accs', team: 'team', ex: 'ex' };
+/** Открыть экран по ссылке из чата команды: /start accs_1. true, если ссылка распознана. */
+export async function openDeepLink(chatId, user, arg) {
+  const m = /^(accs|team|ex)_(\d+)$/.exec(arg || '');
+  if (!m) return false;
+  try {
+    await show(chatId, null, await screen(user, DEEP[m[1]], m[2]));
+  } catch (e) {
+    if (e instanceof Denied) { await ui.html(chatId, `⛔ ${esc(e.message)}`); return true; }
+    throw e;
+  }
+  return true;
+}
+
 export async function sendHome(chatId, user) {
   const scr = await scrHome(user);
   if (!scr) return false;
