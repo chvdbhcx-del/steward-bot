@@ -600,7 +600,19 @@ test('сообщения экранируют HTML', async () => {
   await db.run("UPDATE clients SET name = '<b>x</b>' WHERE tg_id = 500");
   const o = await issued();
   await sv.handleReceipt(o, pdf('f'), fixture('ok_sber_1000.pdf'));
-  assert.match(sent((c) => c.method === 'sendDocument')[0].caption, /&lt;b&gt;x&lt;\/b&gt;/);
+  await sv.teamConfirm(await db.get('SELECT * FROM orders WHERE id = :i', { ':i': o.id }), 10, false);
+  const toAdmin = sent((c) => c.method === 'sendDocument' && c.chat_id === 1);
+  assert.match(toAdmin[0].caption, /&lt;b&gt;x&lt;\/b&gt;/);
+});
+
+test('чек в чате обменника не показывает, какой клиент его прислал; сотрудник сети видит', async () => {
+  const o = await issued();
+  await sv.handleReceipt(o, pdf('f'), fixture('ok_sber_1000.pdf'));
+  const team = sent((c) => c.method === 'sendDocument' && c.chat_id === -1001)[0].caption;
+  assert.doesNotMatch(team, /Клиент:|ID 500/);
+  await sv.teamConfirm(await db.get('SELECT * FROM orders WHERE id = :i', { ':i': o.id }), 10, false);
+  const admin = sent((c) => c.method === 'sendDocument' && c.chat_id === 1)[0].caption;
+  assert.match(admin, /👤 Клиент: Клиент \(ID 500\)/);
 });
 
 async function freshWorldEmpty() {
