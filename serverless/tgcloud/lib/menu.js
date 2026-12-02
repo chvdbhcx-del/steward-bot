@@ -47,11 +47,10 @@ async function scrHome(user) {
         unpaid ? `💸 Ждут выплаты USDT: ${b(unpaid)}` : '💸 Невыплаченных заявок нет',
       ].join('\n'),
       markup: kb([
-        [btn('🏪 Обменники', 'm:exs'), btn('📋 Заявки', 'm:ord:today')],
-        ...(unpaid ? [[btn(`💸 К выплате (${unpaid})`, 'm:ord:payout')]] : []),
-        [btn('👤 Клиенты', 'm:cl'), btn('🔎 Найти пользователя', 'i:find')],
-        [btn('📁 Проекты', 'm:pjs'), btn('🪪 Мой профиль', `m:pf:${user}`)],
-        [btn('🔄 Обновить', 'm:home')],
+        unpaid ? [btn('📋 Заявки', 'm:ord:today'), btn(`💸 К выплате (${unpaid})`, 'm:ord:payout')] : [btn('📋 Заявки', 'm:ord:today')],
+        [btn('👤 Клиенты', 'm:cl'), btn('🏪 Обменники', 'm:exs')],
+        [btn('📁 Проекты', 'm:pjs'), btn('👥 Сотрудники', 'm:stf')],
+        [btn('🔎 Найти', 'i:find'), btn('🪪 Профиль', `m:pf:${user}`)],
       ]),
     };
   }
@@ -330,104 +329,175 @@ async function scrOrders(user, f = 'today') {
   };
 }
 
-export const CLIENTS_PAGE = 15;
+export const CLIENTS_PAGE = 20;
+export const STAFF_PAGE = 15;
 
 // Telegram ID сотрудников сети одной строкой для SQL (только числа из config.js)
 const adminIdsSql = () => ADMIN_IDS.map(Number).filter(Number.isFinite).join(', ') || '0';
 // Клиент — тот, кто есть в clients, но не в команде обменника и не сотрудник сети
 const CLIENT_ONLY = () => `c.tg_id NOT IN (SELECT tg_id FROM team_members) AND c.tg_id NOT IN (${adminIdsSql()})`;
 
+/** Клиенты по условию, недавние первыми. */
+const clientRows = (where, params = {}) => q.all(
+  `SELECT c.tg_id, c.name, c.active, c.project_id FROM clients c
+   LEFT JOIN people p ON p.tg_id = c.tg_id
+   WHERE ${where} AND ${CLIENT_ONLY()}
+   ORDER BY COALESCE(p.seen_at, 0) DESC, c.id DESC`,
+  params,
+);
+
 /**
- * Категории списка «Клиенты». По умолчанию — только клиенты; сотрудники
- * обменников и сети — отдельными кнопками-фильтрами, без смешивания.
+ * Папки списка клиентов: ключ в callback_data → заголовок, кнопка «назад» и выборка.
+ * p<id> — проект, p0 — без проекта, off — отключённые, all — все активные по активности.
  */
-const PEOPLE_CATS = {
-  cl: {
-    title: 'Активные клиенты', tab: '🟢 Клиенты', icon: '🟢',
-    empty: 'Активных клиентов пока нет. Клиентом становится любой, кто пишет боту в личку.',
-    rows: () => q.all(
-      `SELECT c.tg_id, c.name, p.username, pr.name AS extra FROM clients c
-       LEFT JOIN people p ON p.tg_id = c.tg_id
-       LEFT JOIN projects pr ON pr.id = c.project_id
-       WHERE c.active = 1 AND ${CLIENT_ONLY()}
-       ORDER BY COALESCE(p.seen_at, 0) DESC, c.id DESC`,
-    ).then((r) => r.map((x) => ({ ...x, extra: x.extra || 'без проекта' }))),
-  },
-  clo: {
-    title: 'Отключённые клиенты', tab: '⛔ Отключённые', icon: '⛔',
-    empty: 'Отключённых клиентов нет.',
-    rows: () => q.all(
-      `SELECT c.tg_id, c.name, p.username, pr.name AS extra FROM clients c
-       LEFT JOIN people p ON p.tg_id = c.tg_id
-       LEFT JOIN projects pr ON pr.id = c.project_id
-       WHERE c.active = 0 AND ${CLIENT_ONLY()}
-       ORDER BY COALESCE(p.seen_at, 0) DESC, c.id DESC`,
-    ).then((r) => r.map((x) => ({ ...x, extra: x.extra || 'без проекта' }))),
-  },
-  cls: {
-    title: 'Сотрудники обменников', tab: '🏪 Обменники', icon: '🏪',
+async function clientFolder(key) {
+  if (key === 'off') return { title: '⛔ Отключённые', icon: '⛔', empty: 'Отключённых клиентов нет.', rows: await clientRows('c.active = 0') };
+  if (key === 'all') return { title: '🕒 Все клиенты', icon: '🟢', empty: 'Активных клиентов пока нет. Клиентом становится любой, кто пишет боту в личку.', rows: await clientRows('c.active = 1') };
+  const id = Number(String(key).replace(/^p/, ''));
+  if (!id) return { title: '❔ Без проекта', icon: '🟢', note: 'Бот попросит выбрать проект при следующей заявке.', empty: 'Все клиенты с проектом.', rows: await clientRows('c.active = 1 AND c.project_id IS NULL') };
+  const p = await byId('projects', id);
+  need(p, 'Проект не найден.');
+  return { title: `📁 ${p.name}`, icon: '🟢', empty: 'В этом проекте пока нет активных клиентов.', rows: await clientRows('c.active = 1 AND c.project_id = :p', { ':p': id }) };
+}
+
+/** Кнопки листания: ◀️ N / M ▶️ (только если страниц больше одной). */
+function pager(prefix, page, pages) {
+  if (pages <= 1) return [];
+  return [[
+    btn(page > 0 ? '◀️' : '·', `${prefix}:${page > 0 ? page - 1 : page}`),
+    btn(`${page + 1} / ${pages}`, `${prefix}:${page}`),
+    btn(page < pages - 1 ? '▶️' : '·', `${prefix}:${page < pages - 1 ? page + 1 : page}`),
+  ]];
+}
+const clampPage = (arg, pages) => Math.min(Math.max(0, Math.floor(Number(arg)) || 0), pages - 1);
+const plural = (n, one, few, many) => {
+  const d = n % 10, h = n % 100;
+  return d === 1 && h !== 11 ? one : d >= 2 && d <= 4 && (h < 12 || h > 14) ? few : many;
+};
+
+/**
+ * «Клиенты» для сотрудника сети: папки по проектам со счётчиками, плюс
+ * «Без проекта», «Отключённые» и общий список по активности. Только клиенты —
+ * сотрудники обменников и сети на экране «Сотрудники».
+ */
+async function scrClients(user) {
+  need(isAdmin(user));
+  const active = await clientRows('c.active = 1');
+  const off = await clientRows('c.active = 0');
+  const byProject = new Map();
+  for (const r of active) byProject.set(r.project_id ?? 0, (byProject.get(r.project_id ?? 0) || 0) + 1);
+  const projects = (await sv.allProjects()).filter((p) => p.active || byProject.get(p.id));
+  const folders = projects.map((p) => btn(`📁 ${short(p.name, 16)} · ${byProject.get(p.id) || 0}`, `m:clf:p${p.id}:0`));
+  const extra = [];
+  if (byProject.get(0)) extra.push(btn(`❔ Без проекта · ${byProject.get(0)}`, 'm:clf:p0:0'));
+  if (off.length) extra.push(btn(`⛔ Отключённые · ${off.length}`, 'm:clf:off:0'));
+  const total = active.length + off.length;
+  return {
+    text: [
+      `👤 ${b('Клиенты')}`,
+      total ? `${total} всего · ${active.length} ${plural(active.length, 'активный', 'активных', 'активных')}${off.length ? ` · ${off.length} отключено` : ''}` : 'Клиентов пока нет. Клиентом становится любой, кто пишет боту в личку.',
+    ].join('\n'),
+    markup: kb([
+      ...rows2(folders),
+      ...rows2(extra),
+      ...(active.length ? [[btn(`🕒 Все по активности · ${active.length}`, 'm:clf:all:0')]] : []),
+      [btn('🔎 Поиск', 'i:find'), btn('🏠 Меню', 'm:home')],
+    ]),
+  };
+}
+
+/** Клиенты одной папки: только кнопки, по 2 в ряд, постранично по CLIENTS_PAGE. */
+async function scrClientFolder(user, key, pageArg) {
+  need(isAdmin(user));
+  const f = await clientFolder(key);
+  const pages = Math.max(1, Math.ceil(f.rows.length / CLIENTS_PAGE));
+  const page = clampPage(pageArg, pages);
+  const list = f.rows.slice(page * CLIENTS_PAGE, (page + 1) * CLIENTS_PAGE);
+  return {
+    text: [
+      `${b(f.title)} · ${f.rows.length} ${plural(f.rows.length, 'клиент', 'клиента', 'клиентов')}`,
+      f.rows.length ? `сначала недавние${pages > 1 ? ` · стр. ${page + 1} из ${pages}` : ''}` : f.empty,
+      f.rows.length && f.note ? f.note : null,
+    ].filter((x) => x !== null).join('\n'),
+    markup: kb([
+      ...rows2(list.map((r) => btn(`${f.icon} ${short(r.name, 18)}`, `m:pf:${r.tg_id}`))),
+      ...pager(`m:clf:${key}`, page, pages),
+      [btn('⬅️ Проекты', 'm:cl'), btn('🔎 Поиск', 'i:find')],
+    ]),
+  };
+}
+
+/** «Сотрудники»: команды обменников и сеть — отдельно от клиентов. */
+async function scrStaff(user) {
+  need(isAdmin(user));
+  const team = await q.get('SELECT COUNT(DISTINCT tg_id) AS n FROM team_members');
+  return {
+    text: `👥 ${b('Сотрудники')}\nКоманды обменников и сеть — отдельно от клиентов.`,
+    markup: kb([
+      [btn(`🏪 Команды обменников · ${team.n}`, 'm:stx:0')],
+      [btn(`🛠 Сотрудники сети · ${ADMIN_IDS.length}`, 'm:stn:0')],
+      [btn('➕ Пригласить в команду', 'm:exs')],
+      back('m:home', '⬅️ Главная'),
+    ]),
+  };
+}
+
+const STAFF_LISTS = {
+  stx: {
+    title: '🏪 Команды обменников',
     empty: 'В командах обменников пока никого нет.',
-    rows: () => q.all(
-      `SELECT m.tg_id, COALESCE(p.name, c.name, 'ID ' || m.tg_id) AS name, p.username,
-              GROUP_CONCAT(e.name, ', ') AS extra
-       FROM team_members m
-       JOIN exchangers e ON e.id = m.exchanger_id
-       LEFT JOIN people p ON p.tg_id = m.tg_id
-       LEFT JOIN clients c ON c.tg_id = m.tg_id
-       GROUP BY m.tg_id
-       ORDER BY MIN(e.priority), MIN(e.id), m.tg_id`,
-    ),
+    rows: async () => {
+      const rows = await q.all(
+        `SELECT m.tg_id, e.name AS ex, COALESCE(p.name, c.name, 'ID ' || m.tg_id) AS name
+         FROM team_members m
+         JOIN exchangers e ON e.id = m.exchanger_id
+         LEFT JOIN people p ON p.tg_id = m.tg_id
+         LEFT JOIN clients c ON c.tg_id = m.tg_id
+         ORDER BY e.priority, e.id, m.tg_id`,
+      );
+      return rows.map((r) => ({ tg_id: r.tg_id, label: `🏪 ${short(r.ex, 14)} · ${short(r.name, 18)}` }));
+    },
   },
-  cla: {
-    title: 'Сотрудники сети', tab: '🛠 Сеть', icon: '🛠',
+  stn: {
+    title: '🛠 Сотрудники сети',
     empty: 'Список сотрудников сети пуст (ADMIN_IDS в config.js).',
     rows: async () => {
-      const people = new Map((await q.all(`SELECT tg_id, name, username FROM people WHERE tg_id IN (${adminIdsSql()})`)).map((r) => [r.tg_id, r]));
-      return ADMIN_IDS.map((id) => ({ tg_id: id, name: people.get(id)?.name || `ID ${id}`, username: people.get(id)?.username, extra: people.has(id) ? null : 'ещё не писал боту' }));
+      const people = new Map((await q.all(`SELECT tg_id, name FROM people WHERE tg_id IN (${adminIdsSql()})`)).map((r) => [r.tg_id, r]));
+      return ADMIN_IDS.map((id) => ({ tg_id: id, label: `🛠 ${short(people.get(id)?.name || `ID ${id}`, 24)}${people.has(id) ? '' : ' · не писал боту'}` }));
     },
   },
 };
 
-/**
- * Список людей для сотрудника сети по категориям, постранично по CLIENTS_PAGE.
- * Клиенты — сначала те, кто писал боту недавно. Кнопка человека открывает профиль
- * (у клиента там «Сменить проект» и отключение).
- */
-async function scrClients(user, catKey, pageArg) {
+/** Список сотрудников: кнопка на человека (открывает профиль), по одной в ряд. */
+async function scrStaffList(user, key, pageArg) {
   need(isAdmin(user));
-  const cat = PEOPLE_CATS[catKey] || PEOPLE_CATS.cl;
-  const key = PEOPLE_CATS[catKey] ? catKey : 'cl';
-  const all = await cat.rows();
-  const counts = {};
-  for (const k of Object.keys(PEOPLE_CATS)) counts[k] = k === key ? all.length : (await PEOPLE_CATS[k].rows()).length;
-  const pages = Math.max(1, Math.ceil(all.length / CLIENTS_PAGE));
-  const page = Math.min(Math.max(0, Math.floor(Number(pageArg)) || 0), pages - 1);
-  const list = all.slice(page * CLIENTS_PAGE, (page + 1) * CLIENTS_PAGE);
-  const line = (r, i) => `${page * CLIENTS_PAGE + i + 1}. ${cat.icon} ${esc(short(r.name, 28))}${r.username ? ` · @${esc(r.username)}` : ''}${r.extra ? ` · ${esc(r.extra)}` : ''}`;
-  const nav = [];
-  if (pages > 1) {
-    nav.push(btn(page > 0 ? '◀️' : '·', `m:${key}:${page > 0 ? page - 1 : page}`));
-    nav.push(btn(`${page + 1} / ${pages}`, `m:${key}:${page}`));
-    nav.push(btn(page < pages - 1 ? '▶️' : '·', `m:${key}:${page < pages - 1 ? page + 1 : page}`));
-  }
-  const tabs = Object.entries(PEOPLE_CATS).map(([k, c]) => btn(`${k === key ? '• ' : ''}${c.tab} (${counts[k]})`, `m:${k}:0`));
+  const l = STAFF_LISTS[key];
+  const all = await l.rows();
+  const pages = Math.max(1, Math.ceil(all.length / STAFF_PAGE));
+  const page = clampPage(pageArg, pages);
+  const list = all.slice(page * STAFF_PAGE, (page + 1) * STAFF_PAGE);
   return {
-    text: [
-      `👤 ${b(cat.title)}`,
-      '',
-      `Клиентов: ${counts.cl} активных, ${counts.clo} отключено`,
-      pages > 1 ? `Страница ${page + 1} из ${pages}` : null,
-      '',
-      ...(list.length ? list.map(line) : [cat.empty]),
-      list.length ? '\nНажмите на человека, чтобы открыть профиль.' : null,
-    ].filter((x) => x !== null).join('\n'),
+    text: `${b(l.title)}${all.length ? ` · ${all.length}` : `\n\n${l.empty}`}`,
     markup: kb([
-      ...rows2(list.map((r) => btn(`${cat.icon} ${short(r.name, 18)}`, `m:pf:${r.tg_id}`))),
-      ...(nav.length ? [nav] : []),
-      ...rows2(tabs),
-      [btn('🔎 Найти по @username или ID', 'i:find')],
-      home(),
+      ...list.map((r) => [btn(r.label, `m:pf:${r.tg_id}`)]),
+      ...pager(`m:${key}`, page, pages),
+      back('m:stf', '⬅️ Сотрудники'),
     ]),
+  };
+}
+
+/** Последние заявки клиента — для сотрудника сети из профиля. */
+async function scrClientOrders(user, tgId) {
+  need(isAdmin(user));
+  const client = await q.get('SELECT * FROM clients WHERE tg_id = :t', { ':t': tgId });
+  need(client, 'Клиент не найден.');
+  const last = await q.all('SELECT * FROM orders WHERE client_id = :c ORDER BY id DESC LIMIT 10', { ':c': client.id });
+  const paid = new Set((await q.all('SELECT order_id FROM payouts WHERE client_id = :c', { ':c': client.id })).map((r) => r.order_id));
+  return {
+    text: [`📋 ${b(`Заявки · ${esc(client.name)}`)}`, '', ...(last.length
+      ? last.map((o) => ORDER_SHORT(o) + (paid.has(o.id) ? ' · 💸 выплачено' : o.status === S.accepted ? ' · ждёт выплаты' : ''))
+      : ['Заявок пока нет.'])].join('\n'),
+    markup: kb([back(`m:pf:${tgId}`, '⬅️ Профиль')]),
   };
 }
 
@@ -622,22 +692,31 @@ export async function scrProfile(viewer, tgId) {
       st.first ? `📅 Первая заявка: ${esc(ui.dateTime(st.first).slice(0, 10))}` : null,
       active ? `⏳ Сейчас: ${b(`заявка №${active.id}`)} · ${esc(active.status.toLowerCase())}` : null);
     const paid = new Set((await q.all('SELECT order_id FROM payouts WHERE client_id = :c', { ':c': client.id })).map((r) => r.order_id));
-    if (last.length) lines.push('', b('Последние заявки'), ...last.map((o) => ORDER_SHORT(o) + (paid.has(o.id) ? ' · 💸 выплачено' : o.status === S.accepted ? ' · ждёт выплаты' : '')));
+    // Сотруднику сети последние заявки — отдельной кнопкой «📋 Заявки», карточка остаётся короткой
+    if (last.length && !admin) lines.push('', b('Последние заявки'), ...last.map((o) => ORDER_SHORT(o) + (paid.has(o.id) ? ' · 💸 выплачено' : o.status === S.accepted ? ' · ждёт выплаты' : '')));
     if (admin) clientUnpaid = unpaid;
   }
 
   const rows = [];
-  if (admin && client && !memberships.length) rows.push([btn(project ? '📁 Сменить проект' : '📁 Выбрать проект', `m:pjc:${tgId}`)]);
+  const clientCard = admin && client && !memberships.length;
+  if (clientCard) rows.push([btn('📋 Заявки', `m:clord:${tgId}`), btn(project ? '📁 Сменить проект' : '📁 Выбрать проект', `m:pjc:${tgId}`)]);
   if (admin) rows.push(...rows2(clientUnpaid.slice(0, 4).map((o) => btn(`💸 Выплата №${o.id} · ${sv.usdtDue(o)} USDT`, `m:po:${o.id}`))));
-  if (admin && client && !memberships.length) rows.push([btn(client.active ? '⛔ Отключить клиента' : '✅ Включить клиента', `a:clt:${tgId}`)]);
   for (const m of memberships) {
     const canRm = !self && (admin || leadOf.some((x) => x.id === m.id));
     if (canRm) rows.push([btn(`✖ Убрать из «${short(m.ex_name, 18)}»`, `m:rmc:${m.id}`)]);
   }
   // Кнопка-ссылка только по @username: ссылка tg://user в кнопке может не пройти из-за приватности
-  if (!self && person?.username) rows.push([ui.urlBtn('💬 Написать в Telegram', `https://t.me/${person.username}`)]);
+  const write = !self && person?.username ? ui.urlBtn('💬 Написать', `https://t.me/${person.username}`) : null;
+  if (clientCard && !self) {
+    rows.push([write, btn(client.active ? '⛔ Отключить' : '✅ Включить', `a:clt:${tgId}`)].filter(Boolean));
+    // Назад — в папку, где клиент в списке: его проект, «Без проекта» или «Отключённые»
+    const folder = !client.active ? 'off' : `p${project && client.project_id ? client.project_id : 0}`;
+    rows.push([btn(`⬅️ ${!client.active ? 'Отключённые' : project ? short(project.name, 16) : 'Без проекта'}`, `m:clf:${folder}:0`), ...home()]);
+    return { text: lines.filter((x) => x !== null).join('\n'), markup: kb(rows) };
+  }
+  if (write) rows.push([write]);
   rows.push([btn('🔄 Обновить', `m:pf:${tgId}`)]);
-  if (admin && !self) rows.push([btn('⬅️ К клиентам', 'm:cl'), ...home()]);
+  if (admin && !self) rows.push([btn('⬅️ Сотрудники', 'm:stf'), ...home()]);
   else if (!self && leadOf.length) rows.push(back(`m:team:${leadOf[0].exchanger_id}`, '⬅️ К команде'));
   else if (memberships.length || admin) rows.push(home());
   return { text: lines.filter((x) => x !== null).join('\n'), markup: kb(rows) };
@@ -998,7 +1077,7 @@ async function action(cb, name, x, y) {
   }
 }
 
-async function screen(user, name, x) {
+async function screen(user, name, x, y) {
   switch (name) {
     case 'home': return scrHome(user);
     case 'exs': return scrExchangers(user);
@@ -1011,10 +1090,12 @@ async function screen(user, name, x) {
     case 'ac': return scrAccount(user, Number(x));
     case 'py': return scrPayee(user, Number(x));
     case 'ord': return scrOrders(user, x);
-    case 'cl':
-    case 'clo':
-    case 'cls':
-    case 'cla': return scrClients(user, name, x);
+    case 'cl': return scrClients(user);
+    case 'clf': return scrClientFolder(user, x, y);
+    case 'clord': return scrClientOrders(user, Number(x));
+    case 'stf': return scrStaff(user);
+    case 'stx':
+    case 'stn': return scrStaffList(user, name, x);
     case 'pf': return scrProfile(user, Number(x));
     case 'pfo': {
       const o = await byId('orders', Number(x));
@@ -1054,7 +1135,7 @@ export async function onMenuCallback(cb, parts) {
       return true;
     }
     await clearDialog(user);
-    const scr = kind === 'm' ? await screen(user, name, x) : await action(cb, name, Number(x), y);
+    const scr = kind === 'm' ? await screen(user, name, x, y) : await action(cb, name, Number(x), y);
     if (!scr) { await ui.answer(cb, 'Нет доступа.', true); return true; }
     await show(chat, cb.message.message_id, scr);
     await ui.answer(cb, '');

@@ -348,69 +348,87 @@ test('экраны заявок и клиентов открываются', asy
   await onCallback(cbm(1, 'm:ord:open'));
   assert.match(lastEdit().text, /№\d+ · 1 000,00 ₽ · Реквизиты выданы · Alpha/);
   await onCallback(cbm(1, 'm:cl'));
-  assert.match(lastEdit().text, /Клиентов: 1 активных/);
+  assert.match(lastEdit().text, /1 всего · 1 активный/);
 });
 
-test('«Клиенты»: только клиенты, постранично, остальные роли отдельными вкладками', async () => {
-  // 40 активных клиентов, 2 отключённых; сотрудник обменника 11 и сотрудник сети 1 тоже записаны в clients
+test('«Клиенты»: папки по проектам, клиенты кнопками, сотрудники отдельно', async () => {
+  // 40 активных клиентов в BLK, 2 отключённых, 1 без проекта; сотрудник обменника 11 и сотрудник сети 1 тоже записаны в clients
   for (let i = 0; i < 40; i++) {
     await db.run("INSERT INTO clients (tg_id, name, kind, active, project_id) VALUES (:t, :n, 'own', 1, :p)", { ':t': 1000 + i, ':n': `Клиент${i}`, ':p': w.projects.BLK });
     await db.run('INSERT INTO people (tg_id, name, username, seen_at) VALUES (:t, :n, :u, :s)', { ':t': 1000 + i, ':n': `Клиент${i}`, ':u': `user${i}`, ':s': 100 + i });
   }
-  await db.run("INSERT INTO clients (tg_id, name, kind, active) VALUES (2000, 'Отключённый', 'own', 0), (2001, 'Отключённый2', 'own', 0)");
+  await db.run("INSERT INTO clients (tg_id, name, kind, active) VALUES (2000, 'Отключённый', 'own', 0), (2001, 'Отключённый2', 'own', 0), (2002, 'Безпроекта', 'own', 1)");
   await db.run("INSERT INTO clients (tg_id, name, kind, active) VALUES (11, 'Саппорт', 'own', 1), (1, 'Админ', 'own', 1)");
   await db.run("INSERT INTO people (tg_id, name, username, seen_at) VALUES (11, 'Саппорт Альфы', 'alpha_sup', 1)");
 
+  // экран папок: только счётчики, без списка людей в тексте
   await onCallback(cbm(1, 'm:cl'));
   let m = lastEdit();
-  assert.match(m.text, /Клиентов: 41 активных, 2 отключено/);
-  assert.match(m.text, /Страница 1 из 3/);
-  // недавние первыми, с @username и проектом
-  assert.match(m.text, /1\. 🟢 Клиент39 · @user39 · BLK/);
-  assert.doesNotMatch(m.text, /Саппорт|Админ|Отключённый/);
+  assert.match(m.text, /44 всего · 42 активных · 2 отключено/);
+  assert.doesNotMatch(m.text, /Клиент39|Саппорт|Админ/);
   let bs = buttons(m);
-  assert.equal(bs.filter((x) => x.callback_data.startsWith('m:pf:')).length, 15);
-  assert.ok(bs.some((x) => x.callback_data === 'm:pf:1039'));
-  assert.ok(bs.some((x) => x.callback_data === 'm:cl:1' && x.text === '▶️'));
-  assert.ok(bs.some((x) => x.text === '🏪 Обменники (2)' || x.text === '🏪 Обменники (3)'));
+  assert.ok(bs.some((x) => x.text === '📁 BLK · 40' && x.callback_data === `m:clf:p${w.projects.BLK}:0`));
+  assert.ok(bs.some((x) => x.text === '📁 DEP MIDL · 1'));
+  assert.ok(bs.some((x) => x.text === '❔ Без проекта · 1' && x.callback_data === 'm:clf:p0:0'));
+  assert.ok(bs.some((x) => x.text === '⛔ Отключённые · 2' && x.callback_data === 'm:clf:off:0'));
+  assert.ok(bs.some((x) => x.text === '🕒 Все по активности · 42'));
+  assert.ok(!bs.some((x) => x.callback_data.startsWith('m:pf:')));
+  assert.ok(!bs.some((x) => /Обменники|Сеть/.test(x.text)));
 
-  // последняя страница: 11 человек, тестовый «Клиент» без people — в конце
-  await onCallback(cbm(1, 'm:cl:2'));
+  // внутри проекта: кнопки по 2 в ряд, 20 на странице, недавние первыми
+  await onCallback(cbm(1, `m:clf:p${w.projects.BLK}:0`));
   m = lastEdit();
-  assert.match(m.text, /Страница 3 из 3/);
-  assert.equal(buttons(m).filter((x) => x.callback_data.startsWith('m:pf:')).length, 11);
-  assert.match(m.text, /41\. 🟢 Клиент · DEP MIDL/);
-  assert.ok(buttons(m).some((x) => x.callback_data === 'm:cl:1' && x.text === '◀️'));
-  // номер страницы за пределами — последняя
-  await onCallback(cbm(1, 'm:cl:99'));
-  assert.match(lastEdit().text, /Страница 3 из 3/);
-
-  await onCallback(cbm(1, 'm:clo:0'));
-  m = lastEdit();
-  assert.match(m.text, /Отключённые клиенты/);
-  assert.match(m.text, /⛔ Отключённый2/);
+  assert.match(m.text, /BLK<\/b> · 40 клиентов/);
+  assert.match(m.text, /стр\. 1 из 2/);
   assert.doesNotMatch(m.text, /Клиент39/);
+  bs = buttons(m);
+  assert.equal(bs.filter((x) => x.callback_data.startsWith('m:pf:')).length, 20);
+  assert.equal(bs[0].callback_data, 'm:pf:1039');
+  assert.equal(m.reply_markup.inline_keyboard[0].length, 2);
+  assert.ok(bs.some((x) => x.callback_data === `m:clf:p${w.projects.BLK}:1` && x.text === '▶️'));
+  assert.ok(bs.some((x) => x.callback_data === 'm:cl'));
+  await onCallback(cbm(1, `m:clf:p${w.projects.BLK}:99`));
+  assert.match(lastEdit().text, /стр\. 2 из 2/);
 
-  await onCallback(cbm(1, 'm:cls:0'));
+  await onCallback(cbm(1, 'm:clf:p0:0'));
+  bs = buttons(lastEdit());
+  assert.deepEqual(bs.filter((x) => x.callback_data.startsWith('m:pf:')).map((x) => x.callback_data), ['m:pf:2002']);
+
+  await onCallback(cbm(1, 'm:clf:off:0'));
   m = lastEdit();
-  assert.match(m.text, /Сотрудники обменников/);
-  assert.match(m.text, /Саппорт Альфы · @alpha_sup · Alpha/);
-  assert.doesNotMatch(m.text, /Клиент39/);
+  assert.match(m.text, /Отключённые<\/b> · 2 клиента/);
+  assert.ok(buttons(m).some((x) => x.text === '⛔ Отключённый2'));
 
-  await onCallback(cbm(1, 'm:cla:0'));
+  await onCallback(cbm(1, 'm:clf:all:0'));
+  assert.match(lastEdit().text, /Все клиенты<\/b> · 42 клиента/);
+
+  // сотрудники — с главной, отдельно от клиентов
+  await onCallback(cbm(1, 'm:home'));
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === 'm:stf'));
+  await onCallback(cbm(1, 'm:stf'));
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === 'm:stx:0'));
+  await onCallback(cbm(1, 'm:stx:0'));
   m = lastEdit();
-  assert.match(m.text, /Сотрудники сети/);
-  assert.match(m.text, /1\. 🛠 U1/);
-  assert.doesNotMatch(m.text, /Клиент39/);
+  assert.match(m.text, /Команды обменников/);
+  assert.ok(buttons(m).some((x) => x.text === '🏪 Alpha · Саппорт Альфы' && x.callback_data === 'm:pf:11'));
+  await onCallback(cbm(1, 'm:stn:0'));
+  assert.ok(buttons(lastEdit()).some((x) => x.text.startsWith('🛠 U1') || x.text.startsWith('🛠 ID 1')));
 
-  // профиль клиента из списка, обратно — к списку
+  // профиль клиента: заявки за кнопкой, назад — в папку проекта
   await onCallback(cbm(1, 'm:pf:1039'));
-  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === 'm:cl'));
+  bs = buttons(lastEdit());
+  assert.ok(bs.some((x) => x.callback_data === 'm:clord:1039'));
+  assert.ok(bs.some((x) => x.callback_data === 'a:clt:1039' && x.text === '⛔ Отключить'));
+  assert.ok(bs.some((x) => x.callback_data === `m:clf:p${w.projects.BLK}:0` && x.text === '⬅️ BLK'));
+  await onCallback(cbm(1, 'm:clord:1039'));
+  assert.match(lastEdit().text, /Заявки · Клиент39<\/b>/);
+  await onCallback(cbm(1, 'm:pf:2000'));
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === 'm:clf:off:0'));
 });
 
 test('«Клиенты»: список видит только сотрудник сети', async () => {
   for (const who of [500, 11, 10]) {
-    for (const scr of ['m:cl', 'm:cl:1', 'm:clo:0', 'm:cls:0', 'm:cla:0']) {
+    for (const scr of ['m:cl', 'm:clf:p0:0', 'm:clf:off:0', 'm:clf:all:0', 'm:stf', 'm:stx:0', 'm:stn:0', 'm:clord:1']) {
       calls.length = 0;
       await onCallback(cbm(who, scr));
       assert.equal(calls.filter((c) => c.method === 'editMessageText').length, 0, `${who} ${scr}`);
