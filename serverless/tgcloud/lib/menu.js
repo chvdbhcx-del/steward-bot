@@ -5,7 +5,7 @@
 import { api } from 'sdk';
 import { q, byId, insert, now, audit } from './store.js';
 import { S } from './status.js';
-import { isAdmin, INVITE_TTL_HOURS, PENDING_ROLE_TTL_HOURS } from './config.js';
+import { isAdmin, INVITE_TTL_HOURS, PENDING_ROLE_TTL_HOURS, MAX_RECEIPT_BYTES } from './config.js';
 import { formatAmount, formatPhone, phone10, payeeKind, legalForm } from './normalize.js';
 import * as sv from './services.js';
 import { esc, b, code, kb, btn, urlBtn, botUsername } from './ui.js';
@@ -573,8 +573,8 @@ async function scrPayout(user, orderId) {
   const done = await sv.payoutOf(o.id);
   if (done) {
     return {
-      text: `💸 ${b(`Заявка №${o.id}`)}\n\nВыплата подтверждена: ${b(`${done.usdt} USDT`)}${done.project ? `\nПроект: ${b(done.project)}` : done.wallet ? `\nКошелёк: ${code(done.wallet)}` : ''}${done.tx ? `\nХеш: ${code(done.tx)}` : ''}\n${esc(ui.dateTime(done.confirmed_at))}`,
-      markup: kb([[btn('🪪 Профиль клиента', `m:pfo:${o.id}`)], home()]),
+      text: `💸 ${b(`Заявка №${o.id}`)}\n\nВыплата подтверждена: ${b(`${done.usdt} USDT`)}${done.project ? `\nПроект: ${b(done.project)}` : done.wallet ? `\nКошелёк: ${code(done.wallet)}` : ''}${done.tx ? `\nХеш: ${code(done.tx)}` : ''}\n${esc(ui.dateTime(done.confirmed_at))}\n${done.proof_file_id ? `🖼 Скриншот выплаты приложен ${esc(ui.dateTime(done.proof_at))}` : '📎 Скриншот выплаты не приложен'}`,
+      markup: kb([...sv.proofButtons(done), [btn('🪪 Профиль клиента', `m:pfo:${o.id}`)], home()]),
     };
   }
   return { text: await sv.payoutText(o), markup: sv.payoutButtons(o) };
@@ -604,7 +604,8 @@ const PROMPTS = {
   order_req: 'Пришлите реквизиты для клиента любым текстом (номер карты, СБП, банк, получатель, комментарий).',
   pjnew: `Пришлите название нового проекта (до ${sv.PROJECT_NAME_MAX} символов).`,
   pjren: `Пришлите новое название проекта (до ${sv.PROJECT_NAME_MAX} символов).`,
-  po: 'Пришлите сумму USDT и, если есть, хеш транзакции через пробел. Например:\n157.07 0x3f2a…',
+  po: 'Пришлите сумму USDT и, если есть, хеш транзакции через пробел. Например:\n157.07 0x3f2a…\n\nМожно сразу приложить скриншот выплаты: пришлите картинку с этим текстом в подписи (без подписи — сумма по курсу).',
+  pp: 'Пришлите скриншот или фото выплаты: картинкой или файлом (PNG, JPG, до 10 МБ). Он уйдёт клиенту.',
   find: 'Пришлите @username или Telegram ID пользователя.',
   mbr: 'Пришлите @username нового сотрудника команды (или его Telegram ID).',
   cloff: 'Пришлите Telegram ID клиента, которого нужно отключить.',
@@ -615,7 +616,7 @@ async function startInput(cb, kind, data) {
   const user = cb.from.id;
   // Проверка прав до запроса ввода
   if (['rate', 'mbr', 'payee'].includes(kind)) need(await sv.canManage(user, data.ex));
-  if (['prio', 'exnew', 'cloff', 'clon', 'mbrl', 'find', 'po', 'pjnew', 'pjren'].includes(kind)) need(isAdmin(user));
+  if (['prio', 'exnew', 'cloff', 'clon', 'mbrl', 'find', 'po', 'pp', 'pjnew', 'pjren'].includes(kind)) need(isAdmin(user));
   if (kind === 'accadd') { const p = await byId('payees', data.payee); need(p && (await sv.canManage(user, p.exchanger_id))); }
   if (kind === 'accedit') { const a = await sv.accountWithNames(data.acc); need(a && (await sv.canManage(user, a.exchanger_id))); }
   await saveDialog(user, kind, data, cb.message.message_id);
@@ -738,9 +739,12 @@ export async function handleInput(msg) {
         need(o, 'Заявка не найдена.');
         const r = await sv.confirmPayout(o, user, amount, rest.join(' ') || null);
         await clearDialog(user);
-        await ui.html(chat, `✅ Выплата по заявке №${o.id} подтверждена: ${b(`${r.usdt} USDT`)}. Клиент уведомлён.`);
+        await ui.html(chat, `✅ Выплата по заявке №${o.id} подтверждена: ${b(`${r.usdt} USDT`)}. Клиент уведомлён.\n📎 Можно приложить скриншот выплаты — он уйдёт клиенту.`,
+          { reply_markup: kb(sv.proofButtons(await sv.payoutOf(o.id))) });
         return show(chat, null, await scrProfile(user, (await byId('clients', o.client_id)).tg_id)).then(() => true);
       }
+      case 'pp':
+        return retry(chat, d, 'Нужна картинка, а не текст.');
       case 'find': {
         const id = await findUser(text);
         if (!id) return retry(chat, d, 'Не нашёл. По @username находятся только те, кто уже писал боту.');
@@ -772,6 +776,41 @@ export async function handleInput(msg) {
         await clearDialog(user);
         return false;
     }
+  } catch (e) {
+    if (e instanceof sv.UserError) return retry(chat, d, e.message);
+    if (e instanceof Denied) { await clearDialog(user); await ui.html(chat, `⛔ ${esc(e.message)}`); return true; }
+    throw e;
+  }
+}
+
+/**
+ * Картинка от сотрудника сети в шаге ввода: скриншот выплаты.
+ * «pp» — приложить к подтверждённой выплате; «po» — подтвердить выплату
+ * (сумма и хеш в подписи, без подписи — по курсу) и сразу приложить.
+ * Возвращает true, если сообщение обработано.
+ */
+export async function handleMedia(msg, file) {
+  const user = msg.from.id;
+  const d = await getDialog(user);
+  if (!d || !['po', 'pp'].includes(d.kind)) return false;
+  const chat = msg.chat.id;
+  const data = JSON.parse(d.data || '{}');
+  try {
+    need(isAdmin(user));
+    if (file.size > MAX_RECEIPT_BYTES) return retry(chat, d, 'Файл больше 10 МБ.');
+    if (!sv.isImageFile(file)) return retry(chat, d, 'Нужна картинка: скриншот или фото (можно файлом PNG/JPG).');
+    const o = await byId('orders', data.order);
+    need(o, 'Заявка не найдена.');
+    let head = '';
+    if (d.kind === 'po') {
+      const [amount, ...rest] = String(msg.caption || '').trim().split(/\s+/).filter(Boolean);
+      const r = await sv.confirmPayout(o, user, amount || null, rest.join(' ') || null);
+      head = `✅ Выплата по заявке №${o.id} подтверждена: ${b(`${r.usdt} USDT`)}. Клиент уведомлён.\n`;
+    }
+    const { replaced } = await sv.attachPayoutProof(o, user, file);
+    await clearDialog(user);
+    await ui.html(chat, `${head}🖼 Скриншот выплаты по заявке №${o.id} ${replaced ? 'заменён' : 'приложен'} и отправлен клиенту.`);
+    return show(chat, null, await scrPayout(user, o.id)).then(() => true);
   } catch (e) {
     if (e instanceof sv.UserError) return retry(chat, d, e.message);
     if (e instanceof Denied) { await clearDialog(user); await ui.html(chat, `⛔ ${esc(e.message)}`); return true; }
@@ -912,7 +951,7 @@ async function screen(user, name, x) {
   }
 }
 
-const INPUT_KEYS = { po: 'order', mbr: 'ex', mbrl: 'ex', rate: 'ex', prio: 'ex', payee: 'ex', accadd: 'payee', accedit: 'acc', pjren: 'pj' };
+const INPUT_KEYS = { po: 'order', pp: 'order', mbr: 'ex', mbrl: 'ex', rate: 'ex', prio: 'ex', payee: 'ex', accadd: 'payee', accedit: 'acc', pjren: 'pj' };
 
 /** Кнопки меню: m:… (экран), a:… (действие), i:… (ввод), bk:… (банк), x (отмена). */
 export async function onMenuCallback(cb, parts) {

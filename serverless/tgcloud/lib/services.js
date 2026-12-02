@@ -813,6 +813,45 @@ export async function confirmPayout(order, actor, usdt = null, tx = null) {
   return { usdt: amount, tx: hash };
 }
 
+/** Картинка ли это (скриншот/фото): фото или документ image/*. PDF и прочее — нет. */
+export const isImageFile = (file) => !!file && !file.bad && (file.kind === 'photo' || (file.kind === 'document' && !file.isPdf));
+
+export const payoutProofCaption = (p) => `🧾 ${ui.b(`Подтверждение выплаты · заявка №${p.order_id}`)}\n${ui.esc(p.usdt)} USDT${p.tx ? ` · хеш ${ui.code(p.tx)}` : ''}`;
+
+/**
+ * Сотрудник сети прикладывает к подтверждённой выплате скриншот или фото
+ * (фото или картинка файлом). Повторная отправка заменяет прежний.
+ * Скриншот уходит клиенту. В чат обменника не пересылается: на нём обычно
+ * виден кошелёк клиента, а данные клиента обменнику не показываем.
+ */
+export async function attachPayoutProof(order, actor, file) {
+  if (!isAdmin(actor)) throw new UserError('Прикладывает скриншот сотрудник сети.');
+  const p = await payoutOf(order.id);
+  if (!p) throw new UserError('Сначала подтвердите выплату, потом приложите скриншот.');
+  if (!isImageFile(file)) throw new UserError('Нужна картинка: скриншот или фото (можно файлом PNG/JPG).');
+  const replaced = !!p.proof_file_id;
+  await q.run('UPDATE payouts SET proof_file_id = :f, proof_kind = :k, proof_by = :b, proof_at = :t WHERE id = :id', {
+    ':f': file.fileId, ':k': file.kind, ':b': actor, ':t': now(), ':id': p.id,
+  });
+  await audit(actor, replaced ? 'payout_proof_replaced' : 'payout_proof_added', 'order', order.id, { kind: file.kind });
+  const client = await byId('clients', order.client_id);
+  await ui.sendReceipt(client.tg_id, file, payoutProofCaption(p));
+  return { replaced };
+}
+
+/** Прислать сохранённый скриншот выплаты в чат (сотруднику сети). */
+export async function sendPayoutProof(chatId, orderId) {
+  const p = await payoutOf(orderId);
+  if (!p?.proof_file_id) throw new UserError('К этой выплате скриншот не приложен.');
+  await ui.sendReceipt(chatId, { fileId: p.proof_file_id, kind: p.proof_kind }, payoutProofCaption(p));
+}
+
+/** Кнопки под подтверждённой выплатой: приложить/заменить и показать скриншот. */
+export const proofButtons = (p) => [
+  ...(p.proof_file_id ? [[ui.btn('🖼 Скриншот выплаты', `pps:${p.order_id}`)]] : []),
+  [ui.btn(p.proof_file_id ? '📎 Заменить скриншот' : '📎 Приложить скриншот', `i:pp:${p.order_id}`)],
+];
+
 /** Сколько USDT клиент получил всего (сумма подтверждённых выплат). */
 export async function usdtReceived(clientId) {
   const rows = await q.all('SELECT usdt FROM payouts WHERE client_id = :c', { ':c': clientId });

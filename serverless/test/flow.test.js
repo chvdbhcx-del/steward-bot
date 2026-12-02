@@ -521,6 +521,96 @@ test('выплата по непринятой заявке запрещена; 
   assert.match(lastEdit().text, /Ждут выплаты USDT: <b>1<\/b>/);
 });
 
+// ---------- скриншот выплаты ----------
+
+const photoMsg = (from, fileId, caption) => ({ message_id: 2, from: { id: from, is_bot: false }, chat: { id: from, type: 'private' }, photo: [{ file_id: `${fileId}_s`, file_unique_id: 'u1', file_size: 100 }, { file_id: fileId, file_unique_id: 'u2', file_size: 2000 }], ...(caption ? { caption } : {}) });
+const docMsg = (from, fileId, mime, name) => ({ message_id: 3, from: { id: from, is_bot: false }, chat: { id: from, type: 'private' }, document: { file_id: fileId, file_unique_id: 'd1', file_size: 3000, mime_type: mime, file_name: name } });
+
+test('после «Выплачено» сотрудник сети прикладывает скриншот — он уходит клиенту', async () => {
+  const o = await accepted(1550000);
+  const card = calls.filter((c) => c.chat_id === 1 && c.text?.includes('К выплате')).at(-1);
+  await onCallback({ ...cbm(1, `po:${o.id}`), message: { message_id: 5, chat: { id: 1 }, text: card.text } });
+  // под вердиктом — кнопка «Приложить скриншот»
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === `i:pp:${o.id}`));
+  await onCallback(cbm(1, `i:pp:${o.id}`));
+  assert.match(lastEdit().text, /скриншот или фото выплаты/);
+  // текст вместо картинки — просим картинку
+  await onMessage(msg(1, 'вот'));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('Нужна картинка')).length);
+  // PDF не принимаем
+  await onMessage(docMsg(1, 'pdf1', 'application/pdf', 'a.pdf'));
+  assert.equal((await sv.payoutOf(o.id)).proof_file_id, null);
+  // фото принимаем: сохраняется самое крупное, клиенту уходит фото с подписью
+  await onMessage(photoMsg(1, 'shot1'));
+  const p = await sv.payoutOf(o.id);
+  assert.equal(p.proof_file_id, 'shot1');
+  assert.equal(p.proof_kind, 'photo');
+  assert.equal(p.proof_by, 1);
+  const toClient = sent((c) => c.method === 'sendPhoto' && c.chat_id === 500).at(-1);
+  assert.equal(toClient.photo, 'shot1');
+  assert.match(toClient.caption, new RegExp(`Подтверждение выплаты · заявка №${o.id}`));
+  assert.match(toClient.caption, /162\.30 USDT/);
+  // в чат обменника скриншот не уходит (на нём кошелёк клиента)
+  assert.equal(sent((c) => (c.method === 'sendPhoto' || c.method === 'sendDocument') && c.chat_id === -1001 && c.photo === 'shot1').length, 0);
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('приложен и отправлен клиенту')).length);
+  // экран выплаты: отметка и кнопки «Скриншот» / «Заменить»
+  await onCallback(cbm(1, `m:po:${o.id}`));
+  assert.match(lastEdit().text, /Скриншот выплаты приложен/);
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === `pps:${o.id}`));
+  assert.ok(buttons(lastEdit()).some((x) => x.text.includes('Заменить')));
+  await onCallback(cbm(1, `pps:${o.id}`));
+  assert.equal(sent((c) => c.method === 'sendPhoto' && c.chat_id === 1).at(-1).photo, 'shot1');
+  // замена картинкой-файлом
+  await onCallback(cbm(1, `i:pp:${o.id}`));
+  await onMessage(docMsg(1, 'shot2', 'image/png', 'tx.png'));
+  const p2 = await sv.payoutOf(o.id);
+  assert.equal(p2.proof_file_id, 'shot2');
+  assert.equal(p2.proof_kind, 'document');
+  assert.equal(sent((c) => c.method === 'sendDocument' && c.chat_id === 500).at(-1).document, 'shot2');
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('заменён')).length);
+});
+
+test('«Другая сумма или хеш» с картинкой: подпись — сумма и хеш, выплата и скриншот разом', async () => {
+  const o = await accepted(100000);
+  await onCallback(cbm(1, `i:po:${o.id}`));
+  await onMessage(photoMsg(1, 'shot3', '10,5 0xabc'));
+  const p = await sv.payoutOf(o.id);
+  assert.equal(p.usdt, '10.5');
+  assert.equal(p.tx, '0xabc');
+  assert.equal(p.proof_file_id, 'shot3');
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Отправлено 10.5 USDT')).length);
+  assert.equal(sent((c) => c.method === 'sendPhoto' && c.chat_id === 500).at(-1).photo, 'shot3');
+  // без подписи — сумма по курсу
+  const o2 = await accepted(200000);
+  await onCallback(cbm(1, `i:po:${o2.id}`));
+  await onMessage(photoMsg(1, 'shot4'));
+  assert.equal((await sv.payoutOf(o2.id)).usdt, sv.usdtDue(o2));
+  // выплата без скриншота по-прежнему работает текстом
+  const o3 = await accepted(300000);
+  await onCallback(cbm(1, `i:po:${o3.id}`));
+  await onMessage(msg(1, '5'));
+  assert.equal((await sv.payoutOf(o3.id)).proof_file_id, null);
+  assert.ok(buttons(sent((c) => c.chat_id === 1 && c.text?.includes(`заявке №${o3.id} подтверждена`)).at(-1)).some((x) => x.callback_data === `i:pp:${o3.id}`));
+});
+
+test('скриншот: только сотрудник сети, только к подтверждённой выплате', async () => {
+  const o = await accepted();
+  const img = { fileId: 'x', kind: 'photo' };
+  await assert.rejects(() => sv.attachPayoutProof(o, 1, img), /Сначала подтвердите выплату/);
+  await sv.confirmPayout(o, 1);
+  await assert.rejects(() => sv.attachPayoutProof(o, 11, img), /сотрудник сети/);
+  await assert.rejects(() => sv.attachPayoutProof(o, 1, { fileId: 'p', kind: 'document', isPdf: true }), /Нужна картинка/);
+  // участник команды не может открыть шаг и не видит скриншот
+  await onCallback(cbm(11, `i:pp:${o.id}`));
+  assert.equal(calls.filter((c) => c.method === 'editMessageText' && c.chat_id === 11).length, 0);
+  await sv.attachPayoutProof(o, 1, img);
+  await onCallback(cbm(11, `pps:${o.id}`));
+  assert.equal(sent((c) => c.method === 'sendPhoto' && c.chat_id === 11).length, 0);
+  // фото от сотрудника вне шага ввода ничего не прикладывает
+  await onMessage(photoMsg(1, 'stray'));
+  assert.equal((await sv.payoutOf(o.id)).proof_file_id, 'x');
+});
+
 // ---------- бот только в чатах команд ----------
 
 const added = (chatId, from, status = 'member') => ({ chat: { id: chatId, type: 'supergroup', title: 'Левый чат' }, from: { id: from, first_name: 'X' }, new_chat_member: { status } });

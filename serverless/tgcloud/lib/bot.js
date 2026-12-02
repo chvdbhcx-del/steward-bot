@@ -192,6 +192,11 @@ export async function onMessage(msg) {
       return menu.sendHome(msg.chat.id, me);
     }
     if (!c && msg.text && (await menu.handleInput(msg))) return;
+    // Скриншот/фото выплаты от сотрудника сети (шаг «Приложить скриншот» или «Другая сумма или хеш»)
+    if (!c && !msg.text) {
+      const file = receiptFile(msg);
+      if (file && (await menu.handleMedia(msg, file))) return;
+    }
     if (c && isAdmin(me)) {
       const reply = await adminCommand(c.cmd, c.args, msg);
       if (reply !== null) return ui.send(msg.chat.id, reply);
@@ -262,10 +267,10 @@ async function startOrder(chatId, client, amount, bank) {
 }
 
 /** Дописать итог к сообщению с кнопками и убрать кнопки. */
-async function appendVerdict(m, line) {
+async function appendVerdict(m, line, markup) {
   const base = ui.esc(m.caption ?? m.text ?? '');
-  if (m.caption !== undefined || m.document || m.photo) return ui.setCaption(m, `${base}\n\n${line}`);
-  return ui.edit(m.chat.id, m.message_id, `${base}\n\n${line}`);
+  if (m.caption !== undefined || m.document || m.photo) return ui.setCaption(m, `${base}\n\n${line}`, markup);
+  return ui.edit(m.chat.id, m.message_id, `${base}\n\n${line}`, markup);
 }
 
 export async function onCallback(cb) {
@@ -335,8 +340,20 @@ export async function onCallback(cb) {
     if (!order) return ui.answer(cb, 'Заявка не найдена.', true);
     try {
       const r = await sv.confirmPayout(order, user);
-      await appendVerdict(cb.message, `✅ ${ui.b(`Выплачено ${r.usdt} USDT`)} — ${ui.esc(who)}, ${ui.hhmm(now())}. Клиент уведомлён.`);
+      await appendVerdict(cb.message, `✅ ${ui.b(`Выплачено ${r.usdt} USDT`)} — ${ui.esc(who)}, ${ui.hhmm(now())}. Клиент уведомлён.\n📎 Можно приложить скриншот выплаты — он уйдёт клиенту.`,
+        ui.kb(sv.proofButtons(await sv.payoutOf(order.id))));
       return ui.answer(cb, 'Выплата подтверждена, клиент уведомлён.');
+    } catch (e) {
+      if (e instanceof sv.UserError) return ui.answer(cb, e.message, true);
+      throw e;
+    }
+  }
+  if (kind === 'pps') {
+    // Показать сотруднику сети сохранённый скриншот выплаты
+    if (!isAdmin(user)) return ui.answer(cb, 'Только для сотрудника сети.', true);
+    try {
+      await sv.sendPayoutProof(cb.message.chat.id, id);
+      return ui.answer(cb, '');
     } catch (e) {
       if (e instanceof sv.UserError) return ui.answer(cb, e.message, true);
       throw e;

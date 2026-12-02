@@ -181,6 +181,7 @@ export const pendingRoles = table('pending_roles', {
 
 // Выплата USDT клиенту по принятой заявке. Подтверждает сотрудник сети
 // после того, как USDT отправлены; клиенту уходит уведомление.
+// К выплате можно приложить скриншот перевода — он уходит клиенту.
 export const payouts = table('payouts', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   orderId: integer('order_id').notNull().unique(),
@@ -191,6 +192,11 @@ export const payouts = table('payouts', {
   project: text('project'), // название проекта клиента на момент выплаты
   confirmedBy: integer('confirmed_by').notNull(),
   confirmedAt: integer('confirmed_at').notNull(),
+  // Скриншот или фото выплаты (необязательно): file_id Telegram и как его слать
+  proofFileId: text('proof_file_id'),
+  proofKind: text('proof_kind'), // photo | document
+  proofBy: integer('proof_by'),
+  proofAt: integer('proof_at'),
 }, (t) => ({ clientIdx: index('idx_payouts_client').on(t.clientId) }));
 
 // Кошелёк USDT клиента — больше не используется (заменён проектом). Таблица
