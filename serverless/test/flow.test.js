@@ -1128,3 +1128,42 @@ test('просроченный ответ на prompt после передач�
   assert.ok(sent((c) => c.chat_id === -1001 && c.text?.includes('передана другому обменнику')).length);
   assert.equal((await order(1)).status, S.awaiting);
 });
+
+test('панель обменника без «Обновить»: обновляется сама и только при изменениях', async () => {
+  await onCallback(cbm(11, 'm:home'));
+  const panel = lastEdit();
+  assert.equal(panel.chat_id, 11);
+  assert.ok(!buttons(panel).some((x) => x.text.includes('🔄') || x.text.includes('Обновить')));
+  // «Курс» и «Профиль» в одном ряду, без пустого места
+  assert.deepEqual(panel.reply_markup.inline_keyboard.at(-1).map((x) => x.text), ['📈 Курс', '🪪 Профиль']);
+  const edits11 = () => calls.filter((c) => c.method === 'editMessageText' && c.chat_id === 11 && c.message_id === 77);
+  const before = edits11().length;
+  // сеть меняет курс — открытая панель сотрудника перерисовывается сама
+  await onCallback(cbm(1, `i:rate:${w.ex1}`));
+  await onMessage(msg(1, '97.10'));
+  assert.equal(edits11().length, before + 1);
+  assert.match(edits11().at(-1).text, /97\.10/);
+  // ничего не изменилось — повторных правок нет
+  await onCallback(cbm(1, 'm:home'));
+  await onMessage(msg(500, 'привет'));
+  assert.equal(edits11().length, before + 1);
+  // сотрудник ушёл с панели на другой экран — его больше не затирает
+  await onCallback(cbm(11, `m:accs:${w.ex1}`));
+  const n = edits11().length;
+  await onCallback(cbm(1, `i:rate:${w.ex1}`));
+  await onMessage(msg(1, '98'));
+  assert.equal(edits11().length, n);
+});
+
+test('панель по /start приходит новым сообщением и тоже обновляется', async () => {
+  await onMessage(msg(11, '/start'));
+  const sentPanel = sent((c) => c.method === 'sendMessage' && c.chat_id === 11 && c.text?.includes('Alpha')).at(-1);
+  assert.ok(sentPanel);
+  const row = await db.get('SELECT * FROM panels WHERE chat_id = 11');
+  assert.ok(row);
+  await onCallback(cbm(1, `i:rate:${w.ex1}`));
+  await onMessage(msg(1, '99'));
+  const e = calls.filter((c) => c.method === 'editMessageText' && c.chat_id === 11 && c.message_id === row.message_id).at(-1);
+  assert.ok(e, 'панель не обновилась');
+  assert.match(e.text, /<b>99<\/b>/);
+});

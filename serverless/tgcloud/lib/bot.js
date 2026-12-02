@@ -118,7 +118,7 @@ async function leaveForeignChat(chat, from) {
 }
 
 /** Бота добавили в чат или изменили его права. */
-export async function onMyChatMember(upd) {
+async function onMyChatMemberInner(upd) {
   await sv.tick();
   const chat = upd?.chat;
   if (!chat || !GROUP_TYPES.includes(chat.type)) return;
@@ -160,7 +160,7 @@ async function onGroupMessage(msg, c) {
   }
 }
 
-export async function onMessage(msg) {
+async function onMessageInner(msg) {
   await sv.tick();
   if (msg.chat?.type === 'channel') return leaveForeignChat(msg.chat, null);
   if (!msg.from || msg.from.is_bot) return;
@@ -273,7 +273,7 @@ async function appendVerdict(m, line, markup) {
   return ui.edit(m.chat.id, m.message_id, `${base}\n\n${line}`, markup);
 }
 
-export async function onCallback(cb) {
+async function onCallbackInner(cb) {
   await sv.tick();
   if (cb.from) {
     await sv.rememberPerson(cb.from);
@@ -386,3 +386,11 @@ export async function onAnyUpdate() {
   await sv.tick();
 }
 
+
+/** После каждого обновления — освежить открытые панели обменников (кнопки «Обновить» нет). */
+const withPanels = (fn) => async (arg) => {
+  try { return await fn(arg); } finally { await menu.refreshPanels(); }
+};
+export const onMyChatMember = withPanels(onMyChatMemberInner);
+export const onMessage = withPanels(onMessageInner);
+export const onCallback = withPanels(onCallbackInner);

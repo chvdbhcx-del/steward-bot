@@ -101,11 +101,12 @@ async function scrExchanger(user, exId) {
     rows.push([btn('📈 Курс', `i:rate:${ex.id}`), btn('⚙️ Ещё', `m:exm:${ex.id}`)]);
     rows.push(back('m:exs', '⬅️ К обменникам'));
   } else {
-    if (manage) rows.push([btn('📈 Курс', `i:rate:${ex.id}`)]);
+    // Кнопки «Обновить» нет: открытая панель обновляется сама (refreshPanels)
     const n = (await sv.memberExchangers(user)).length;
-    rows.push(n > 1 ? back('m:home', '⬅️ К обменникам') : [btn('🪪 Профиль', `m:pf:${user}`), btn('🔄', `m:ex:${ex.id}`)]);
+    const nav = n > 1 ? btn('⬅️ К обменникам', 'm:home') : btn('🪪 Профиль', `m:pf:${user}`);
+    rows.push(manage ? [btn('📈 Курс', `i:rate:${ex.id}`), nav] : [nav]);
   }
-  return { text, markup: kb(rows) };
+  return { text, markup: kb(rows), panel: ex.id };
 }
 
 /** Редкие настройки обменника — только сотрудник сети. */
@@ -788,8 +789,65 @@ export const clearDialog = (user) => q.run('DELETE FROM dialogs WHERE tg_id = :t
 
 /** Показать экран: заменить сообщение с вопросом или прислать новое. */
 async function show(chatId, messageId, scr) {
-  if (messageId && (await ui.edit(chatId, messageId, scr.text, scr.markup))) return;
-  await ui.html(chatId, scr.text, { reply_markup: scr.markup });
+  let shown = messageId && (await ui.edit(chatId, messageId, scr.text, scr.markup)) ? messageId : null;
+  if (!shown) shown = await ui.html(chatId, scr.text, { reply_markup: scr.markup });
+  await trackPanel(chatId, messageId, shown, scr);
+}
+
+// ---------- самообновление панели обменника ----------
+
+const PANEL_TTL_SEC = 3 * 86400; // старые панели не трогаем
+const PANEL_MAX = 100;
+const panelBody = (scr) => scr.text + '\n' + JSON.stringify(scr.markup || null);
+
+/**
+ * Запомнить панель обменника, показанную в личке, или забыть её, если на месте
+ * панели теперь другой экран (иначе обновление затёрло бы этот экран).
+ */
+async function trackPanel(chatId, oldMessageId, messageId, scr) {
+  if (scr.panel && messageId && chatId > 0) {
+    const row = { message_id: messageId, tg_id: chatId, exchanger_id: scr.panel, body: panelBody(scr), shown_at: now() };
+    const cur = await q.get('SELECT id FROM panels WHERE chat_id = :c', { ':c': chatId });
+    if (cur) await q.run('UPDATE panels SET message_id = :message_id, tg_id = :tg_id, exchanger_id = :exchanger_id, body = :body, shown_at = :shown_at WHERE id = :id', { ...Object.fromEntries(Object.entries(row).map(([k, v]) => [`:${k}`, v])), ':id': cur.id });
+    else await insert('panels', { chat_id: chatId, ...row });
+    return;
+  }
+  for (const m of new Set([oldMessageId, messageId].filter(Boolean))) {
+    await q.run('DELETE FROM panels WHERE chat_id = :c AND message_id = :m', { ':c': chatId, ':m': m });
+  }
+}
+
+/**
+ * Обновить открытые панели обменников. Вызывается после каждого входящего
+ * обновления (фоновых задач на платформе нет): панель перерисовывается, и
+ * сообщение редактируется, только если текст или кнопки изменились — так нет
+ * лишних запросов к Telegram. Смена суток тоже подхватывается при первом
+ * обновлении после полуночи.
+ */
+export async function refreshPanels() {
+  let rows;
+  try {
+    rows = await q.all('SELECT * FROM panels WHERE shown_at >= :t ORDER BY shown_at DESC LIMIT :n', { ':t': now() - PANEL_TTL_SEC, ':n': PANEL_MAX });
+  } catch (e) {
+    console.error('panels: read failed', e?.message || e);
+    return;
+  }
+  for (const p of rows) {
+    try {
+      let scr = null;
+      try { scr = await scrExchanger(p.tg_id, p.exchanger_id); } catch (e) { if (!(e instanceof Denied)) throw e; }
+      if (!scr) { await q.run('DELETE FROM panels WHERE id = :id', { ':id': p.id }); continue; }
+      const body = panelBody(scr);
+      if (body === p.body) continue;
+      if (await ui.edit(p.chat_id, p.message_id, scr.text, scr.markup)) {
+        await q.run('UPDATE panels SET body = :b WHERE id = :id', { ':b': body, ':id': p.id });
+      } else {
+        await q.run('DELETE FROM panels WHERE id = :id', { ':id': p.id }); // сообщение удалено или недоступно
+      }
+    } catch (e) {
+      console.error('panels: refresh failed', e?.message || e);
+    }
+  }
 }
 
 const retry = async (chatId, d, problem) => {
@@ -1216,7 +1274,7 @@ export async function openDeepLink(chatId, user, arg) {
 export async function sendHome(chatId, user) {
   const scr = await scrHome(user);
   if (!scr) return false;
-  await ui.html(chatId, scr.text, { reply_markup: scr.markup });
+  await show(chatId, null, scr);
   return true;
 }
 
