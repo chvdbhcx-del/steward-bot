@@ -44,7 +44,13 @@ async function safe(fn) {
   try { return await fn(); } catch (e) { console.error('telegram call failed', e?.description || e?.message || e); return null; }
 }
 
+// Раньше в личке висела постоянная клавиатура «☰ Меню / 🪪 Профиль». Теперь всё в кнопках
+// под сообщениями, а любое сообщение в личку без своих кнопок заодно убирает старую клавиатуру
+// (у пользователя её не видно, повторная отправка ничего не меняет).
+const REMOVE_KEYBOARD = { remove_keyboard: true };
+
 export async function send(chatId, text, extra = {}) {
+  if (chatId > 0 && extra.reply_markup === undefined) extra = { ...extra, reply_markup: REMOVE_KEYBOARD };
   const m = await safe(() => api.sendMessage({ chat_id: chatId, text, ...extra }));
   return m?.message_id ?? null;
 }

@@ -27,7 +27,7 @@ async function leadCommand(cmd, args, msg) {
   if (cmd !== 'account_add' && cmd !== 'account_edit') return null;
   const m = /^(\d+)\s+([\s\S]+)$/.exec(args);
   const pb = m ? parsePhoneBank(m[2]) : null;
-  if (!pb) return { text: `Формат: /${cmd} <№ ${cmd === 'account_add' ? 'получателя' : 'счёта'}> +7 912 345-67-89, Сбербанк\nПроще через меню: ${menu.MENU_BUTTON} → Счета.` };
+  if (!pb) return { text: `Формат: /${cmd} <№ ${cmd === 'account_add' ? 'получателя' : 'счёта'}> +7 912 345-67-89, Сбербанк\nПроще через меню: /menu → Счета.` };
   const bank = await sv.findBank(pb[1]);
   if (!bank) return { text: 'Не нашёл банк. Список банков — в меню, при добавлении счёта.' };
   try {
@@ -67,10 +67,21 @@ async function resolveClient(from) {
 
 const CLIENT_HELLO = `👋 Напишите сумму и банк, из которого будете платить:\n${ui.code('15000\nСбер')}`;
 
+/** Приветствие клиента; профиль — кнопкой под сообщением (или /profile). */
+const clientHello = (chatId, user, head = '') =>
+  ui.html(chatId, `${head}${CLIENT_HELLO}`, { reply_markup: ui.kb([[ui.btn('🪪 Профиль', `m:pf:${user}`)]]) });
+
+const MENU_HINT = 'Меню — кнопками под сообщением ниже. Открыть его заново: /menu';
+
 async function staffWelcome(chatId, user, extra = '') {
-  await ui.html(chatId, `${extra}Меню всегда под кнопкой ${ui.b(menu.MENU_BUTTON)} внизу экрана.`, { reply_markup: menu.menuKeyboard });
+  // Сообщение без кнопок: заодно убирает старую клавиатуру внизу экрана
+  await ui.html(chatId, `${extra}${MENU_HINT}`);
   await menu.sendHome(chatId, user);
 }
+
+/** Нажата кнопка старой клавиатуры: убрать клавиатуру и объяснить, где теперь меню. */
+const legacyTap = (chatId, client = false) =>
+  ui.html(chatId, client ? 'Кнопка внизу экрана убрана. Профиль теперь открывается командой /profile.' : 'Кнопки внизу экрана убраны: всё есть в кнопках под сообщениями. Меню: /menu, профиль: /profile');
 
 const HOW = 'Заявки приходят в чат команды: выберите сохранённый счёт или введите реквизиты вручную, а когда клиент пришлёт чек — проверьте поступление в банке и нажмите «Деньги поступили». В меню можно менять курс, заводить получателей (ООО/ИП) и счета и приглашать коллег.';
 
@@ -184,10 +195,12 @@ async function onMessageInner(msg) {
 
   const staff = await menu.isStaff(me);
   if (staff) {
-    if (msg.text === menu.PROFILE_BUTTON || c?.cmd === 'profile') return menu.sendProfile(msg.chat.id, me);
+    if (msg.text === menu.LEGACY_PROFILE_BUTTON) await legacyTap(msg.chat.id);
+    if (msg.text === menu.LEGACY_PROFILE_BUTTON || c?.cmd === 'profile') return menu.sendProfile(msg.chat.id, me);
     // Кнопки из панели в чате команды: /start accs_1, team_1, ex_1
     if (c?.cmd === 'start' && (await menu.openDeepLink(msg.chat.id, me, c.args))) return;
-    if (msg.text === menu.MENU_BUTTON || c?.cmd === 'menu' || c?.cmd === 'start') {
+    if (msg.text === menu.LEGACY_MENU_BUTTON) await legacyTap(msg.chat.id);
+    if (msg.text === menu.LEGACY_MENU_BUTTON || c?.cmd === 'menu' || c?.cmd === 'start') {
       if (c?.cmd === 'start') return staffWelcome(msg.chat.id, me, isAdmin(me) ? `🛠 ${ui.b('Панель сотрудника сети')}\nНастраивать всё можно кнопками. Текстовые команды: /help\n\n` : '');
       return menu.sendHome(msg.chat.id, me);
     }
@@ -206,7 +219,7 @@ async function onMessageInner(msg) {
       if (r) return ui.send(msg.chat.id, r.text);
       if (c.cmd === 'accounts' || c.cmd === 'team') return menu.sendHome(msg.chat.id, me);
     }
-    return ui.html(msg.chat.id, `Нажмите ${ui.b(menu.MENU_BUTTON)}, чтобы открыть меню.`, { reply_markup: menu.menuKeyboard });
+    return ui.html(msg.chat.id, 'Открыть меню: /menu');
   }
 
   const client = await resolveClient(msg.from);
@@ -214,10 +227,11 @@ async function onMessageInner(msg) {
     if (!client) return ui.html(msg.chat.id, 'Доступ к боту закрыт. Обратитесь к сотруднику сети.');
     // Перед началом работы клиент выбирает проект
     if (await sv.needsProject(client)) return askProject(msg.chat.id, '👋 Добро пожаловать!\n\n');
-    return ui.html(msg.chat.id, CLIENT_HELLO, { reply_markup: menu.clientKeyboard });
+    return clientHello(msg.chat.id, me);
   }
   if (!client) return;
-  if (msg.text === menu.PROFILE_BUTTON || c?.cmd === 'profile') return menu.sendProfile(msg.chat.id, me);
+  if (msg.text === menu.LEGACY_PROFILE_BUTTON) await legacyTap(msg.chat.id, true);
+  if (msg.text === menu.LEGACY_PROFILE_BUTTON || c?.cmd === 'profile') return menu.sendProfile(msg.chat.id, me);
 
   const file = receiptFile(msg);
   if (file) {
@@ -296,7 +310,7 @@ async function onCallbackInner(cb) {
       const p = await sv.setClientProject(client, id, user);
       await ui.dropButtons(cb.message);
       await ui.answer(cb, `Проект: ${p.name}`);
-      return ui.html(cb.message.chat.id, `📁 Ваш проект: ${ui.b(p.name)}.\n\n${CLIENT_HELLO}`, { reply_markup: menu.clientKeyboard });
+      return clientHello(cb.message.chat.id, user, `📁 Ваш проект: ${ui.b(p.name)}.\n\n`);
     } catch (e) {
       if (e instanceof sv.UserError) return ui.answer(cb, e.message, true);
       throw e;

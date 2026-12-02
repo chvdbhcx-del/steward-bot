@@ -1282,11 +1282,12 @@ export async function isStaff(user) {
   return isAdmin(user) || !!(await q.get('SELECT id FROM team_members WHERE tg_id = :t', { ':t': user }));
 }
 
-/** Постоянная кнопка «Меню» внизу экрана для сотрудников. */
-export const MENU_BUTTON = '☰ Меню';
-export const PROFILE_BUTTON = '🪪 Профиль';
-export const menuKeyboard = { keyboard: [[{ text: MENU_BUTTON }, { text: PROFILE_BUTTON }]], resize_keyboard: true, is_persistent: true };
-export const clientKeyboard = { keyboard: [[{ text: PROFILE_BUTTON }]], resize_keyboard: true, is_persistent: true };
+/**
+ * Тексты кнопок старой постоянной клавиатуры внизу экрана. Клавиатуры больше нет,
+ * но у кого она ещё не убралась, нажатие по-прежнему открывает меню или профиль.
+ */
+export const LEGACY_MENU_BUTTON = '☰ Меню';
+export const LEGACY_PROFILE_BUTTON = '🪪 Профиль';
 
 /** Прислать профиль новым сообщением. */
 export async function sendProfile(chatId, user) {

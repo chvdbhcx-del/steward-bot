@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { freshWorld, calls, files, fixture, db, sent } from './helpers.js';
 import * as sv from '../tgcloud/lib/services.js';
 import { onMessage, onCallback, onMyChatMember } from '../tgcloud/lib/bot.js';
+import * as ui from '../tgcloud/lib/ui.js';
 import { S } from '../tgcloud/lib/status.js';
 import { ADMIN_IDS, OFFER_TIMEOUT_SEC } from '../tgcloud/lib/config.js';
 
@@ -505,9 +506,42 @@ test('профиль клиента: кнопка, статистика, акт�
   await onCallback(cbm(500, 'm:my'));
   assert.match(lastEdit().text, /№2 · 2 500 ₽ · реквизиты выданы/);
   assert.match(lastEdit().text, /№1 · 1 000 ₽ · ждёт выплаты/);
-  // приветствие клиента приносит кнопку профиля
+  // приветствие клиента: профиль кнопкой под сообщением, постоянной клавиатуры нет
+  calls.length = 0;
   await onMessage(msg(500, '/start'));
-  assert.ok(calls.some((c) => c.chat_id === 500 && c.reply_markup?.keyboard?.[0]?.[0]?.text === '🪪 Профиль'));
+  const hello = calls.find((c) => c.chat_id === 500 && c.text?.includes('Напишите сумму'));
+  assert.deepEqual(hello.reply_markup.inline_keyboard, [[{ text: '🪪 Профиль', callback_data: 'm:pf:500' }]]);
+  assert.ok(!calls.some((c) => c.reply_markup?.keyboard));
+});
+
+test('старая клавиатура внизу экрана убирается, её кнопки ещё работают', async () => {
+  // Сотрудник команды (11) нажал старую «☰ Меню»: подсказка без кнопок убирает клавиатуру, затем меню
+  calls.length = 0;
+  await onMessage(msg(11, '☰ Меню'));
+  const own = calls.filter((c) => c.method === 'sendMessage' && c.chat_id === 11);
+  assert.deepEqual(own[0].reply_markup, { remove_keyboard: true });
+  assert.ok(own.at(-1).reply_markup?.inline_keyboard?.length);
+  // /start сотрудника: первое сообщение убирает клавиатуру, второе — главное меню
+  calls.length = 0;
+  await onMessage(msg(11, '/start'));
+  const st = calls.filter((c) => c.method === 'sendMessage' && c.chat_id === 11);
+  assert.deepEqual(st[0].reply_markup, { remove_keyboard: true });
+  assert.match(st[0].text, /\/menu/);
+  assert.ok(st[1].reply_markup?.inline_keyboard?.length);
+  // Клиент нажал старую «🪪 Профиль»
+  calls.length = 0;
+  await onMessage(msg(500, '🪪 Профиль'));
+  const cl = calls.filter((c) => c.method === 'sendMessage' && c.chat_id === 500);
+  assert.deepEqual(cl[0].reply_markup, { remove_keyboard: true });
+  assert.match(cl.at(-1).text, /Обменяно/);
+  // Нигде больше не отправляется постоянная клавиатура
+  assert.ok(!calls.some((c) => c.reply_markup?.keyboard));
+});
+
+test('в группах клавиатура не трогается', async () => {
+  calls.length = 0;
+  await ui.html(-100500, 'тест');
+  assert.equal(calls.at(-1).reply_markup, undefined);
 });
 
 test('клиент не видит чужой профиль', async () => {
