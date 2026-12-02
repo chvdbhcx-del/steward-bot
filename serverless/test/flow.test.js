@@ -423,6 +423,10 @@ test('профиль сотрудника команды: роль и работ
   assert.match(p.text, /сотрудник команды · Alpha/);
   assert.match(p.text, /Взял заявок: 1/);
   assert.match(p.text, /Проверил чеков: 1/);
+  // у сотрудника команды в профиле нет «Обновить», только «Главное меню»
+  assert.ok(!buttons(p).some((x) => x.text.includes('Обновить')));
+  await onCallback(cbm(1, 'm:pf:11'));
+  assert.ok(buttons(lastEdit()).some((x) => x.text.includes('Обновить')));
   // коллега открывает профиль и может убрать из команды
   await onCallback(cbm(10, 'm:pf:11'));
   assert.ok(buttons(lastEdit()).some((x) => x.text.includes('Убрать из «Alpha»')));

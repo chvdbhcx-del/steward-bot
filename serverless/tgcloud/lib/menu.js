@@ -490,7 +490,8 @@ export async function scrProfile(viewer, tgId) {
   }
   // Кнопка-ссылка только по @username: ссылка tg://user в кнопке может не пройти из-за приватности
   if (!self && person?.username) rows.push([ui.urlBtn('💬 Написать в Telegram', `https://t.me/${person.username}`)]);
-  rows.push([btn('🔄 Обновить', `m:pf:${tgId}`)]);
+  // «Обновить» в профиле нужна только сотруднику сети: у сотрудника команды и клиента данные профиля не меняются, пока он его смотрит
+  if (admin) rows.push([btn('🔄 Обновить', `m:pf:${tgId}`)]);
   if (admin && !self) rows.push([btn('⬅️ К клиентам', 'm:cl'), ...home()]);
   else if (!self && leadOf.length) rows.push(back(`m:team:${leadOf[0].exchanger_id}`, '⬅️ К команде'));
   else if (memberships.length || admin) rows.push(home());
