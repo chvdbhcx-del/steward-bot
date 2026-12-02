@@ -755,7 +755,7 @@ export const unpaidOrders = (clientId) =>
 export async function payoutText(order) {
   const d = await orderDetails(order);
   const uname = (await q.get('SELECT username FROM people WHERE tg_id = :t', { ':t': d.client.tg_id }))?.username;
-  const wallet = await walletOf(d.client.id);
+  const project = await projectOf(d.client);
   return [
     `💸 ${ui.b(`К выплате · заявка №${order.id}`)}`,
     '',
@@ -763,7 +763,7 @@ export async function payoutText(order) {
     `🪙 К выплате: ${ui.b(`${usdtDue(order) ?? '—'} USDT`)}`,
     `👤 Клиент: ${ui.esc(d.client.name)}${uname ? ` · @${ui.esc(uname)}` : ''} · ID ${ui.code(d.client.tg_id)}`,
     `🏪 Обменник: ${ui.esc(d.exchangerName)}`,
-    wallet ? `👛 Кошелёк: ${walletHtml(wallet)}` : '⚠️ Клиент не указал кошелёк USDT. Попросите указать его в профиле.',
+    project ? `📁 Проект: ${ui.b(project.name)}${project.active ? '' : ' (отключён)'}` : '⚠️ Проект клиента не выбран. Выберите его в профиле клиента.',
     '',
     'Когда USDT отправлены клиенту, подтвердите выплату — клиенту придёт уведомление.',
   ].join('\n');
@@ -796,16 +796,16 @@ export async function confirmPayout(order, actor, usdt = null, tx = null) {
   const amount = String(usdt ?? usdtDue(order) ?? '').replace(',', '.');
   if (!USDT_RE.test(amount) || !(Number(amount) > 0)) throw new UserError('Сумма USDT указана неверно. Пример: 157.07');
   const hash = tx ? String(tx).trim().slice(0, 120) : null;
-  const wallet = await walletOf(order.client_id);
+  const client = await byId('clients', order.client_id);
+  const project = await projectOf(client);
   try {
-    await insert('payouts', { order_id: order.id, client_id: order.client_id, usdt: amount, tx: hash, wallet: walletLabel(wallet), confirmed_by: actor, confirmed_at: now() });
+    await insert('payouts', { order_id: order.id, client_id: order.client_id, usdt: amount, tx: hash, project: project?.name ?? null, confirmed_by: actor, confirmed_at: now() });
   } catch (e) {
     throw new UserError('Выплата по этой заявке уже подтверждена.');
   }
-  await audit(actor, 'payout_confirmed', 'order', order.id, { usdt: amount, tx: hash });
-  const client = await byId('clients', order.client_id);
+  await audit(actor, 'payout_confirmed', 'order', order.id, { usdt: amount, tx: hash, project: project?.name ?? null });
   await ui.toClient(client.tg_id, [
-    `💸 ${ui.b(`Отправлено ${amount} USDT`)}${wallet ? ` на ${walletShort(wallet)}` : ''}`,
+    `💸 ${ui.b(`Отправлено ${amount} USDT`)}${project ? ` · проект ${ui.b(project.name)}` : ''}`,
     `Заявка №${order.id}${hash ? ` · хеш ${ui.code(hash)}` : ''}`,
   ].join('\n'));
   const ex = order.exchanger_id ? await byId('exchangers', order.exchanger_id) : null;
@@ -819,65 +819,135 @@ export async function usdtReceived(clientId) {
   return rows.reduce((x, r) => x + Number(r.usdt), 0);
 }
 
-// ---------- кошелёк USDT клиента ----------
+// ---------- проект клиента ----------
+// Вместо кошелька USDT каждый клиент перед началом работы выбирает проект.
+// Проект показывается в карточке выплаты и сохраняется в выплате.
+// Перечень ведёт сотрудник сети: добавить, переименовать, отключить, удалить.
+// Сменить проект у клиента может только сотрудник сети.
 
-export const NETWORKS = ['TRC20', 'ERC20', 'BEP20'];
+/** Начальный перечень. Записывается один раз, дальше перечень ведёт сеть. */
+export const DEFAULT_PROJECTS = ['DEP MIDL', 'DEP BLK', 'MIDL', 'BLK'];
+export const PROJECT_NAME_MAX = 32;
+
+let projectsReady = false;
 
 /**
- * Разбор адреса: TRON (T…, 34 символа base58) → TRC20;
- * 0x + 40 hex → EVM, сеть (ERC20 или BEP20) выбирает клиент.
- * Возвращает { network } | { evm: true } | null.
+ * Заполнить начальный перечень проектов, если его ещё не заполняли.
+ * Признак — запись projects_seeded в журнале: если сеть удалит все проекты,
+ * начальный список не вернётся сам.
  */
-export function parseWallet(raw) {
-  const a = String(raw || '').trim();
-  if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(a)) return { network: 'TRC20', address: a };
-  if (/^0x[0-9a-fA-F]{40}$/.test(a)) return { evm: true, address: a };
-  return null;
-}
-
-export const walletOf = (clientId) => q.get('SELECT * FROM wallets WHERE client_id = :c', { ':c': clientId });
-export const walletLabel = (w) => (w ? `${w.label ? `${w.label} · ` : ''}${w.network} ${w.address}` : null);
-/** «Binance» · TRC20 T… в HTML. */
-export const walletHtml = (w) => `${w.label ? `«${ui.esc(w.label)}» · ` : ''}${ui.b(w.network)} ${ui.code(w.address)}`;
-
-/** Название кошелька: до 32 символов, одной строкой. Пустое убирает название. */
-export async function setWalletLabel(client, raw) {
-  const w = await walletOf(client.id);
-  if (!w) throw new UserError('Сначала укажите кошелёк.');
-  const label = String(raw ?? '').replace(/\s+/g, ' ').trim();
-  if (label.length > 32) throw new UserError('Название длиннее 32 символов. Пришлите покороче.');
-  await q.run('UPDATE wallets SET label = :l, updated_at = :t WHERE id = :id', { ':l': label || null, ':t': now(), ':id': w.id });
-  await audit(client.tg_id, 'wallet_label', 'client', client.id, { old: w.label, new: label || null });
-  return label || null;
-}
-
-export async function setWallet(client, network, address) {
-  if (!NETWORKS.includes(network)) throw new UserError('Неизвестная сеть.');
-  const p = parseWallet(address);
-  if (!p || (p.network && p.network !== network) || (p.evm && network === 'TRC20')) throw new UserError('Адрес не подходит для этой сети.');
-  const old = await walletOf(client.id);
-  await q.run(
-    `INSERT INTO wallets (client_id, network, address, updated_at) VALUES (:c, :n, :a, :t)
-     ON CONFLICT(client_id) DO UPDATE SET network = excluded.network, address = excluded.address, label = NULL, updated_at = excluded.updated_at`,
-    { ':c': client.id, ':n': network, ':a': p.address, ':t': now() },
-  );
-  await audit(client.tg_id, old ? 'wallet_changed' : 'wallet_set', 'client', client.id, { old: walletLabel(old), new: `${network} ${p.address}` });
-  // Если есть невыплаченные заявки, сеть должна знать о смене кошелька
-  if (old && (await unpaidOrders(client.id)).length) {
-    await ui.toAdmins(`👛 Клиент ${ui.b(client.name)} (ID ${ui.code(client.tg_id)}) сменил кошелёк при невыплаченных заявках:\nбыло ${ui.code(walletLabel(old))}\nстало ${ui.code(`${network} ${p.address}`)}`);
+export async function ensureProjects() {
+  if (projectsReady) return;
+  const seeded = await q.get("SELECT id FROM audit_log WHERE action = 'projects_seeded'");
+  if (!seeded) {
+    const have = await q.get('SELECT COUNT(*) AS n FROM projects');
+    if (!have.n) {
+      // ON CONFLICT: два параллельных обновления не упадут на уникальном имени
+      for (const [i, name] of DEFAULT_PROJECTS.entries()) {
+        await q.run('INSERT INTO projects (name, active, sort, created_at) VALUES (:n, 1, :s, :t) ON CONFLICT(name) DO NOTHING', { ':n': name, ':s': i + 1, ':t': now() });
+      }
+    }
+    await audit(null, 'projects_seeded', 'project', null, { names: have.n ? [] : DEFAULT_PROJECTS });
   }
+  projectsReady = true;
 }
 
-/** Кошелёк коротко: название или «TRC20 TQrZ…Z9xYq». HTML. */
-export const walletShort = (w) => (w.label ? ui.esc(w.label) : `${ui.esc(w.network)} ${ui.code(`${w.address.slice(0, 4)}…${w.address.slice(-5)}`)}`);
+/** Сбросить флаг (для тестов, где база пересоздаётся). */
+export const resetProjectsCache = () => { projectsReady = false; };
 
-/** Клиенту: оплата подтверждена, куда придут USDT. */
+export async function allProjects() {
+  await ensureProjects();
+  return q.all('SELECT * FROM projects ORDER BY sort, id');
+}
+export const activeProjects = async () => (await allProjects()).filter((p) => p.active);
+
+/** Проект клиента или null (не выбран или удалён). */
+export async function projectOf(client) {
+  if (!client?.project_id) return null;
+  return byId('projects', client.project_id);
+}
+
+/** Клиенту нужно выбрать проект: не выбран, удалён или отключён сетью. */
+export async function needsProject(client) {
+  const p = await projectOf(client);
+  return !p || !p.active;
+}
+
+function projectName(raw) {
+  const name = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!name) throw new UserError('Название проекта пустое.');
+  if (name.length > PROJECT_NAME_MAX) throw new UserError(`Название длиннее ${PROJECT_NAME_MAX} символов.`);
+  return name;
+}
+
+async function assertUniqueProject(name, exceptId = null) {
+  const rows = await q.all('SELECT id, name FROM projects');
+  const dup = rows.find((r) => r.id !== exceptId && normName(r.name) === normName(name));
+  if (dup) throw new UserError(`Проект «${dup.name}» уже есть.`);
+}
+
+export async function addProject(raw, actor) {
+  if (!isAdmin(actor)) throw new UserError('Проекты ведёт сотрудник сети.');
+  await ensureProjects();
+  const name = projectName(raw);
+  await assertUniqueProject(name);
+  const last = await q.get('SELECT COALESCE(MAX(sort), 0) AS m FROM projects');
+  const id = await insert('projects', { name, active: 1, sort: last.m + 1, created_at: now() });
+  await audit(actor, 'project_added', 'project', id, { name });
+  return id;
+}
+
+export async function renameProject(project, raw, actor) {
+  if (!isAdmin(actor)) throw new UserError('Проекты ведёт сотрудник сети.');
+  const name = projectName(raw);
+  await assertUniqueProject(name, project.id);
+  await q.run('UPDATE projects SET name = :n WHERE id = :id', { ':n': name, ':id': project.id });
+  await audit(actor, 'project_renamed', 'project', project.id, { old: project.name, new: name });
+  return name;
+}
+
+/** Отключённый проект нельзя выбрать; его клиентов бот попросит выбрать другой перед новой заявкой. */
+export async function setProjectActive(project, active, actor) {
+  if (!isAdmin(actor)) throw new UserError('Проекты ведёт сотрудник сети.');
+  await q.run('UPDATE projects SET active = :a WHERE id = :id', { ':a': active ? 1 : 0, ':id': project.id });
+  await audit(actor, active ? 'project_on' : 'project_off', 'project', project.id, { name: project.name });
+}
+
+export const projectClients = async (projectId) => (await q.get('SELECT COUNT(*) AS n FROM clients WHERE project_id = :p', { ':p': projectId })).n;
+
+/** Удалить можно только проект без клиентов; иначе — отключить. Прошлые выплаты хранят название. */
+export async function deleteProject(project, actor) {
+  if (!isAdmin(actor)) throw new UserError('Проекты ведёт сотрудник сети.');
+  const n = await projectClients(project.id);
+  if (n) throw new UserError(`В проекте ${n} клиент(ов). Сначала переведите их в другой проект или отключите проект.`);
+  await q.run('DELETE FROM projects WHERE id = :id', { ':id': project.id });
+  await audit(actor, 'project_deleted', 'project', project.id, { name: project.name });
+}
+
+/**
+ * Проект клиента. Клиент выбирает сам, только когда проекта нет или он
+ * отключён; сменить выбранный может только сотрудник сети.
+ */
+export async function setClientProject(client, projectId, actor) {
+  const p = await byId('projects', projectId);
+  if (!p || !p.active) throw new UserError('Этот проект недоступен. Выберите другой.');
+  const byStaff = isAdmin(actor);
+  if (!byStaff) {
+    if (actor !== client.tg_id) throw new UserError('Нет доступа.');
+    if (!(await needsProject(client))) throw new UserError('Проект уже выбран. Сменить его может сотрудник сети.');
+  }
+  const old = await projectOf(client);
+  if (old?.id === p.id) return p;
+  await q.run('UPDATE clients SET project_id = :p WHERE id = :id', { ':p': p.id, ':id': client.id });
+  await audit(actor, old ? 'client_project_changed' : 'client_project_set', 'client', client.id, { old: old?.name ?? null, new: p.name });
+  if (byStaff) await ui.toClient(client.tg_id, `📁 Сотрудник сети сменил ваш проект: ${ui.b(p.name)}.`);
+  return p;
+}
+
+/** Клиенту: оплата подтверждена. */
 export async function acceptedText(order, client) {
-  const w = await walletOf(client.id);
+  const p = await projectOf(client);
   const u = usdtDue(order);
   const sum = u ? ` ${ui.b(`≈${u} USDT`)}` : ' USDT';
-  return w
-    ? `✅ Оплата подтверждена. Отправим${sum} на ${walletShort(w)}.`
-    : `✅ Оплата подтверждена. Чтобы получить${sum}, укажите кошелёк: ${ui.b('🪪 Профиль')} → «Кошелёк».`;
+  return `✅ Оплата подтверждена. Отправим${sum}${p ? ` · проект ${ui.b(p.name)}` : ''}.`;
 }
-

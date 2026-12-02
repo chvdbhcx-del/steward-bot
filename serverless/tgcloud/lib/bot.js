@@ -206,12 +206,13 @@ export async function onMessage(msg) {
 
   const client = await resolveClient(msg.from);
   if (c?.cmd === 'start') {
-    if (client) return ui.html(msg.chat.id, CLIENT_HELLO, { reply_markup: menu.clientKeyboard });
-    return ui.html(msg.chat.id, 'Доступ к боту закрыт. Обратитесь к сотруднику сети.');
+    if (!client) return ui.html(msg.chat.id, 'Доступ к боту закрыт. Обратитесь к сотруднику сети.');
+    // Перед началом работы клиент выбирает проект
+    if (await sv.needsProject(client)) return askProject(msg.chat.id, '👋 Добро пожаловать!\n\n');
+    return ui.html(msg.chat.id, CLIENT_HELLO, { reply_markup: menu.clientKeyboard });
   }
   if (!client) return;
   if (msg.text === menu.PROFILE_BUTTON || c?.cmd === 'profile') return menu.sendProfile(msg.chat.id, me);
-  if (!c && msg.text && (await menu.handleInput(msg))) return; // ввод кошелька
 
   const file = receiptFile(msg);
   if (file) {
@@ -225,6 +226,7 @@ export async function onMessage(msg) {
   }
 
   if (msg.text && !c) {
+    if (await sv.needsProject(client)) return askProject(msg.chat.id);
     const req = parseRequest(msg.text);
     if (!req) return ui.html(msg.chat.id, `Не понял заявку. Напишите сумму и банк, из которого будете платить, например:\n${ui.code('15000\nСбер')}`);
     const bank = req.bank ? await sv.findBank(req.bank) : null;
@@ -245,7 +247,14 @@ async function askBank(chatId, amount, raw, missing = null) {
   return ui.html(chatId, `${head} Выберите банк кнопкой или напишите заявку так:\n${ui.code(`${Math.floor(amount / 100)}\n${banks[0].name}`)}`, { reply_markup: ui.kb(rows) });
 }
 
+/** Клиент без проекта (или с отключённым) сначала выбирает проект. */
+async function askProject(chatId, head = '') {
+  const scr = await menu.projectPicker(head);
+  return ui.html(chatId, scr.text, { reply_markup: scr.markup });
+}
+
 async function startOrder(chatId, client, amount, bank) {
+  if (await sv.needsProject(client)) return askProject(chatId);
   const busy = await q.get('SELECT * FROM orders WHERE client_id = :c AND status IN (:a, :b, :r)', { ':c': client.id, ':a': S.awaiting, ':b': S.issued, ':r': S.receiptReceived });
   if (busy) return ui.html(chatId, `У вас уже есть активная ${ui.b(`заявка №${busy.id}`)} (${ui.esc(busy.status.toLowerCase())}). Дождитесь её завершения.`);
   await ui.html(chatId, `⏳ Ищу реквизиты в банке ${ui.b(bank.name)}…`);
@@ -272,7 +281,22 @@ export async function onCallback(cb) {
   const user = cb.from.id;
   const who = sv.displayName(cb.from);
 
-  if (['m', 'a', 'i', 'bk', 'wn', 'x'].includes(kind)) return menu.onMenuCallback(cb, parts);
+  if (['m', 'a', 'i', 'bk', 'x'].includes(kind)) return menu.onMenuCallback(cb, parts);
+
+  if (kind === 'pj') {
+    // Клиент выбрал проект кнопкой
+    const client = await resolveClient(cb.from);
+    if (!client) return ui.answer(cb, 'Доступ к боту закрыт.', true);
+    try {
+      const p = await sv.setClientProject(client, id, user);
+      await ui.dropButtons(cb.message);
+      await ui.answer(cb, `Проект: ${p.name}`);
+      return ui.html(cb.message.chat.id, `📁 Ваш проект: ${ui.b(p.name)}.\n\n${CLIENT_HELLO}`, { reply_markup: menu.clientKeyboard });
+    } catch (e) {
+      if (e instanceof sv.UserError) return ui.answer(cb, e.message, true);
+      throw e;
+    }
+  }
 
   if (kind === 'ob') {
     // Клиент выбрал банк кнопкой после суммы без банка

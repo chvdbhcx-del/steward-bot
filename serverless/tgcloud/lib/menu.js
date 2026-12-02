@@ -6,7 +6,7 @@ import { api } from 'sdk';
 import { q, byId, insert, now, audit } from './store.js';
 import { S } from './status.js';
 import { isAdmin, INVITE_TTL_HOURS, PENDING_ROLE_TTL_HOURS } from './config.js';
-import { formatAmount, formatPhone, phone10, payeeKind, legalForm, parseAmount } from './normalize.js';
+import { formatAmount, formatPhone, phone10, payeeKind, legalForm } from './normalize.js';
 import * as sv from './services.js';
 import { esc, b, code, kb, btn, urlBtn, botUsername } from './ui.js';
 import * as ui from './ui.js';
@@ -50,7 +50,7 @@ async function scrHome(user) {
         [btn('🏪 Обменники', 'm:exs'), btn('📋 Заявки', 'm:ord:today')],
         ...(unpaid ? [[btn(`💸 К выплате (${unpaid})`, 'm:ord:payout')]] : []),
         [btn('👤 Клиенты', 'm:cl'), btn('🔎 Найти пользователя', 'i:find')],
-        [btn('🪪 Мой профиль', `m:pf:${user}`)],
+        [btn('📁 Проекты', 'm:pjs'), btn('🪪 Мой профиль', `m:pf:${user}`)],
         [btn('🔄 Обновить', 'm:home')],
       ]),
     };
@@ -360,13 +360,14 @@ const ORDER_SHORT = (o) => `${STATUS_ICON[o.status] || '•'} №${o.id} · ${es
 
 const myClient = (user) => q.get('SELECT * FROM clients WHERE tg_id = :t AND active = 1', { ':t': user });
 
-/** Короткий профиль клиента: итог, ожидающая выплата, кошелёк. Подробности за кнопками. */
+/** Короткий профиль клиента: итог, ожидающая выплата, проект. Подробности за кнопками. */
 async function scrClientProfile(user, client) {
   const person = await q.get('SELECT name FROM people WHERE tg_id = :t', { ':t': user });
   const sum = await q.get('SELECT COALESCE(SUM(amount), 0) AS s FROM orders WHERE client_id = :c AND status = :acc', { ':c': client.id, ':acc': S.accepted });
   const got = await sv.usdtReceived(client.id);
   const unpaid = (await sv.unpaidOrders(client.id)).reduce((x, o) => x + Number(sv.usdtDue(o) || 0), 0);
-  const w = await sv.walletOf(client.id);
+  const p = await sv.projectOf(client);
+  const pick = !p || !p.active;
   const rub = `${formatAmount(sum.s).replace(/,00$/, '')} ₽`;
   return {
     text: [
@@ -374,9 +375,9 @@ async function scrClientProfile(user, client) {
       '',
       `Обменяно: ${b(rub)} · получено ${b(`${got.toFixed(2)} USDT`)}`,
       unpaid > 0 ? `💸 Ждёт выплаты: ${esc(unpaid.toFixed(2))} USDT` : null,
-      w ? `👛 ${sv.walletShort(w)}${w.label ? ` · ${esc(w.network)}` : ''}` : '👛 Кошелёк не указан — укажите, чтобы получать USDT',
+      pick ? '📁 Проект не выбран — выберите, чтобы создавать заявки' : `📁 Проект: ${b(p.name)} · сменить может сотрудник сети`,
     ].filter((x) => x !== null).join('\n'),
-    markup: kb([[btn('📋 Заявки', 'm:my'), btn(w ? '👛 Кошелёк' : '👛 Указать кошелёк', w ? 'm:mw' : 'i:wal')]]),
+    markup: kb([[btn('📋 Заявки', 'm:my'), ...(pick ? [btn('📁 Выбрать проект', 'm:pjme')] : [])]]),
   };
 }
 
@@ -392,14 +393,82 @@ async function scrMyOrders(user) {
   };
 }
 
-async function scrMyWallet(user) {
+/**
+ * Выбор проекта клиентом (кнопки pj:<id>, обрабатывает bot.js). Показывается,
+ * пока проект не выбран или отключён сетью.
+ */
+export async function projectPicker(head = '') {
+  const list = await sv.activeProjects();
+  if (!list.length) return { text: `${head}📁 Проектов пока нет. Обратитесь к сотруднику сети.`, markup: kb([]) };
+  return {
+    text: `${head}📁 ${b('Выберите проект')}\n\nПроект нужен, чтобы пользоваться ботом. Сменить его потом может только сотрудник сети.`,
+    markup: kb(rows2(list.map((p) => btn(p.name, `pj:${p.id}`)))),
+  };
+}
+
+async function scrMyProject(user) {
   const client = await myClient(user);
   need(client);
-  const w = await sv.walletOf(client.id);
-  if (!w) return { text: '👛 Кошелёк не указан.', markup: kb([[btn('👛 Указать кошелёк USDT', 'i:wal')], back(`m:pf:${user}`)]) };
+  if (await sv.needsProject(client)) return projectPicker();
+  return scrClientProfile(user, client);
+}
+
+// ---------- проекты (сотрудник сети) ----------
+
+async function scrProjects(user) {
+  need(isAdmin(user));
+  const list = await sv.allProjects();
+  const counts = new Map((await q.all('SELECT project_id, COUNT(*) AS n FROM clients WHERE project_id IS NOT NULL GROUP BY project_id')).map((r) => [r.project_id, r.n]));
+  const none = await q.get('SELECT COUNT(*) AS n FROM clients WHERE project_id IS NULL AND active = 1');
   return {
-    text: `👛 ${b(w.label || 'Кошелёк')} · ${esc(w.network)}\n${code(w.address)}`,
-    markup: kb([[btn('✏️ Изменить', 'i:wal'), btn('🏷 Название', 'i:walname')], back(`m:pf:${user}`)]),
+    text: [
+      `📁 ${b('Проекты')}`,
+      '',
+      'Клиент выбирает проект перед началом работы; проект виден в карточке выплаты.',
+      list.length ? '' : 'Проектов нет. Добавьте первый.',
+      ...list.map((p) => `${p.active ? '🟢' : '⚪️'} ${esc(p.name)} · клиентов: ${counts.get(p.id) || 0}`),
+      none.n ? `\n⚠️ Клиентов без проекта: ${none.n} (бот попросит выбрать при следующей заявке)` : null,
+    ].filter((x) => x !== null).join('\n'),
+    markup: kb([
+      ...rows2(list.map((p) => btn(`${p.active ? '🟢' : '⚪️'} ${short(p.name, 18)}`, `m:pj:${p.id}`))),
+      [btn('➕ Добавить проект', 'i:pjnew')],
+      home(),
+    ]),
+  };
+}
+
+async function scrProject(user, id) {
+  need(isAdmin(user));
+  const p = await byId('projects', id);
+  need(p, 'Проект не найден.');
+  const n = await sv.projectClients(p.id);
+  return {
+    text: [
+      `📁 ${b(p.name)}`,
+      p.active ? '🟢 доступен для выбора' : '⚪️ отключён: новые клиенты его не видят, его клиенты выберут другой перед новой заявкой',
+      `👤 Клиентов: ${n}`,
+    ].join('\n'),
+    markup: kb([
+      [btn('✏️ Переименовать', `i:pjren:${p.id}`), btn(p.active ? '⏸ Отключить' : '▶️ Включить', `a:pjon:${p.id}`)],
+      ...(n ? [] : [[btn('🗑 Удалить', `a:pjdel:${p.id}`)]]),
+      back('m:pjs', '⬅️ К проектам'),
+    ]),
+  };
+}
+
+/** Сотрудник сети меняет проект клиента. */
+async function scrClientProjectPick(user, tgId) {
+  need(isAdmin(user));
+  const c = await q.get('SELECT * FROM clients WHERE tg_id = :t', { ':t': tgId });
+  need(c, 'Клиент не найден.');
+  const cur = await sv.projectOf(c);
+  const list = await sv.activeProjects();
+  return {
+    text: `📁 ${b(`Проект клиента ${c.name}`)}\n\nСейчас: ${cur ? b(cur.name) : 'не выбран'}\nВыберите новый проект. Клиенту придёт уведомление.`,
+    markup: kb([
+      ...rows2(list.map((p) => btn(`${cur?.id === p.id ? '✅ ' : ''}${p.name}`, `a:pjset:${tgId}:${p.id}`))),
+      back(`m:pf:${tgId}`, '⬅️ К профилю'),
+    ]),
   };
 }
 
@@ -412,7 +481,7 @@ export async function scrProfile(viewer, tgId) {
     if (c) return scrClientProfile(tgId, c);
   }
   let clientUnpaid = [];
-  let wallet = null;
+  let project = null;
   const memberships = await q.all('SELECT m.*, e.name AS ex_name FROM team_members m JOIN exchangers e ON e.id = m.exchanger_id WHERE m.tg_id = :t ORDER BY e.priority, e.id', { ':t': tgId });
   // Коллеги по команде видят профили друг друга
   let leadOf = [];
@@ -464,14 +533,14 @@ export async function scrProfile(viewer, tgId) {
     const active = await q.get('SELECT * FROM orders WHERE client_id = :c AND status IN (:a, :b, :r, :v) ORDER BY id DESC', { ':c': client.id, ':a': S.awaiting, ':b': S.issued, ':r': S.receiptReceived, ':v': S.adminReview });
     const last = await q.all('SELECT * FROM orders WHERE client_id = :c ORDER BY id DESC LIMIT 5', { ':c': client.id });
     const usdtGot = await sv.usdtReceived(client.id);
-    wallet = await sv.walletOf(client.id);
+    project = await sv.projectOf(client);
     const unpaid = await sv.unpaidOrders(client.id);
     const unpaidUsdt = unpaid.reduce((x, o) => x + Number(sv.usdtDue(o) || 0), 0);
     lines.push('', b('Обмены'),
       `📋 Заявок: ${st.n}, успешных: ${st.ok}`,
       `💰 Обменяно: ${b(ui.rub(st.sum))}`,
       `🪙 Получено USDT: ${b(usdtGot.toFixed(2))}`,
-      wallet ? `👛 Кошелёк для выплат: ${wallet.label ? `«${esc(wallet.label)}» · ` : ''}${b(wallet.network)}\n${code(wallet.address)}` : `👛 Кошелёк для выплат: ${b('не указан')}${self ? ' — укажите, чтобы получать USDT' : ''}`,
+      project ? `📁 Проект: ${b(project.name)}${project.active ? '' : ' (отключён)'}` : `📁 Проект: ${b('не выбран')}`,
       unpaid.length ? `💸 Ждёт выплаты: ${unpaid.length} ${unpaid.length === 1 ? 'заявка' : 'заявки'} · ≈ ${esc(unpaidUsdt.toFixed(2))} USDT` : null,
       st.first ? `📅 Первая заявка: ${esc(ui.dateTime(st.first).slice(0, 10))}` : null,
       active ? `⏳ Сейчас: ${b(`заявка №${active.id}`)} · ${esc(active.status.toLowerCase())}` : null);
@@ -481,7 +550,7 @@ export async function scrProfile(viewer, tgId) {
   }
 
   const rows = [];
-  if (self && client && !memberships.length && !isAdmin(tgId)) rows.push([btn(wallet ? '✏️ Изменить кошелёк' : '👛 Указать кошелёк USDT', 'i:wal'), wallet ? btn('🏷 Название', 'i:walname') : null].filter(Boolean));
+  if (admin && client && !memberships.length) rows.push([btn(project ? '📁 Сменить проект' : '📁 Выбрать проект', `m:pjc:${tgId}`)]);
   if (admin) rows.push(...rows2(clientUnpaid.slice(0, 4).map((o) => btn(`💸 Выплата №${o.id} · ${sv.usdtDue(o)} USDT`, `m:po:${o.id}`))));
   if (admin && client && !memberships.length) rows.push([btn(client.active ? '⛔ Отключить клиента' : '✅ Включить клиента', `a:clt:${tgId}`)]);
   for (const m of memberships) {
@@ -504,7 +573,7 @@ async function scrPayout(user, orderId) {
   const done = await sv.payoutOf(o.id);
   if (done) {
     return {
-      text: `💸 ${b(`Заявка №${o.id}`)}\n\nВыплата подтверждена: ${b(`${done.usdt} USDT`)}${done.wallet ? `\nКошелёк: ${code(done.wallet)}` : ''}${done.tx ? `\nХеш: ${code(done.tx)}` : ''}\n${esc(ui.dateTime(done.confirmed_at))}`,
+      text: `💸 ${b(`Заявка №${o.id}`)}\n\nВыплата подтверждена: ${b(`${done.usdt} USDT`)}${done.project ? `\nПроект: ${b(done.project)}` : done.wallet ? `\nКошелёк: ${code(done.wallet)}` : ''}${done.tx ? `\nХеш: ${code(done.tx)}` : ''}\n${esc(ui.dateTime(done.confirmed_at))}`,
       markup: kb([[btn('🪪 Профиль клиента', `m:pfo:${o.id}`)], home()]),
     };
   }
@@ -533,8 +602,8 @@ const PROMPTS = {
   accadd: 'Пришлите номер телефона для СБП. Например: +7 912 345-67-89',
   accedit: 'Пришлите новый номер телефона для СБП. Например: +7 912 345-67-89',
   order_req: 'Пришлите реквизиты для клиента любым текстом (номер карты, СБП, банк, получатель, комментарий).',
-  wal: 'Пришлите адрес кошелька USDT для выплат.\nTRC20 (TRON) начинается с T, ERC20 и BEP20 — с 0x.',
-  walname: 'Как назвать кошелёк? До 32 символов, например: Binance, Основной, Trust Wallet.',
+  pjnew: `Пришлите название нового проекта (до ${sv.PROJECT_NAME_MAX} символов).`,
+  pjren: `Пришлите новое название проекта (до ${sv.PROJECT_NAME_MAX} символов).`,
   po: 'Пришлите сумму USDT и, если есть, хеш транзакции через пробел. Например:\n157.07 0x3f2a…',
   find: 'Пришлите @username или Telegram ID пользователя.',
   mbr: 'Пришлите @username нового сотрудника команды (или его Telegram ID).',
@@ -546,21 +615,11 @@ async function startInput(cb, kind, data) {
   const user = cb.from.id;
   // Проверка прав до запроса ввода
   if (['rate', 'mbr', 'payee'].includes(kind)) need(await sv.canManage(user, data.ex));
-  if (['prio', 'exnew', 'cloff', 'clon', 'mbrl', 'find', 'po'].includes(kind)) need(isAdmin(user));
+  if (['prio', 'exnew', 'cloff', 'clon', 'mbrl', 'find', 'po', 'pjnew', 'pjren'].includes(kind)) need(isAdmin(user));
   if (kind === 'accadd') { const p = await byId('payees', data.payee); need(p && (await sv.canManage(user, p.exchanger_id))); }
   if (kind === 'accedit') { const a = await sv.accountWithNames(data.acc); need(a && (await sv.canManage(user, a.exchanger_id))); }
-  if (kind === 'wal' || kind === 'walname') need(await q.get('SELECT id FROM clients WHERE tg_id = :t AND active = 1', { ':t': user }));
   await saveDialog(user, kind, data, cb.message.message_id);
   await ui.edit(cb.message.chat.id, cb.message.message_id, `✍️ ${esc(PROMPTS[kind])}`, kb([[btn('✖ Отмена', 'x')]]));
-}
-
-/** После сохранения адреса предложить назвать кошелёк. */
-async function askWalletName(chat, user, head, messageId = null) {
-  await saveDialog(user, 'walname', {}, null);
-  const text = `${head}\n\n✍️ ${esc(PROMPTS.walname)}`;
-  const markup = kb([[btn('Без названия', `m:pf:${user}`)]]);
-  if (messageId) await ui.edit(chat, messageId, text, markup);
-  else await ui.html(chat, text, { reply_markup: markup });
 }
 
 async function saveDialog(user, kind, data, messageId) {
@@ -661,31 +720,17 @@ export async function handleInput(msg) {
         }
         return true;
       }
-      case 'wal': {
-        const client = await q.get('SELECT * FROM clients WHERE tg_id = :t AND active = 1', { ':t': user });
-        need(client);
-        const p = sv.parseWallet(text);
-        if (!p) return retry(chat, d, 'Не похоже на адрес USDT. Проверьте и пришлите ещё раз.');
-        if (p.network) {
-          await sv.setWallet(client, p.network, p.address);
-          await askWalletName(chat, user, `✅ Кошелёк сохранён: ${b(p.network)} ${code(p.address)}`);
-          return true;
-        }
-        await saveDialog(user, 'wal_net', { address: p.address }, null);
-        await ui.html(chat, `Адрес ${code(p.address)} подходит для двух сетей. В какой сети отправлять USDT?`, {
-          reply_markup: kb([[btn('ERC20 (Ethereum)', 'wn:ERC20'), btn('BEP20 (BNB Chain)', 'wn:BEP20')], [btn('✖ Отмена', 'x')]]),
-        });
-        return true;
-      }
-      case 'walname': {
-        // Клиент не стал называть кошелёк и сразу пишет заявку
-        if (parseAmount(text.split('\n')[0].trim()) !== null || /^\d/.test(text.trim())) { await clearDialog(user); return false; }
-        const client = await q.get('SELECT * FROM clients WHERE tg_id = :t AND active = 1', { ':t': user });
-        need(client);
-        const label = await sv.setWalletLabel(client, text);
+      case 'pjnew': {
+        const id = await sv.addProject(text, user);
         await clearDialog(user);
-        await ui.html(chat, label ? `🏷 Кошелёк назван ${b(`«${label}»`)}.` : '🏷 Название убрано.');
-        return show(chat, null, await scrProfile(user, user)).then(() => true);
+        return show(chat, null, await scrProject(user, id)).then(() => true);
+      }
+      case 'pjren': {
+        const p = await byId('projects', data.pj);
+        need(p, 'Проект не найден.');
+        await sv.renameProject(p, text, user);
+        await clearDialog(user);
+        return show(chat, null, await scrProject(user, p.id)).then(() => true);
       }
       case 'po': {
         const [amount, ...rest] = text.split(/\s+/);
@@ -722,9 +767,8 @@ export async function handleInput(msg) {
         return show(chat, null, await scrClients(user)).then(() => true);
       }
       default:
-        // Шаг ждёт кнопку (выбор банка или сети), а пришёл текст
+        // Шаг ждёт кнопку (выбор банка), а пришёл текст
         if (d.kind.endsWith('_bank')) { await bankPicker(chat, null, 'Выберите банк кнопкой ниже.'); return true; }
-        if (d.kind === 'wal_net') { await ui.html(chat, 'Выберите сеть кнопкой выше или нажмите «Отмена».'); return true; }
         await clearDialog(user);
         return false;
     }
@@ -814,6 +858,25 @@ async function action(cb, name, x, y) {
       await sv.setPayeeActive(p, !p.active, user);
       return scrPayee(user, p.id);
     }
+    case 'pjon': {
+      const p = await byId('projects', x);
+      need(p, 'Проект не найден.');
+      await sv.setProjectActive(p, !p.active, user);
+      return scrProject(user, p.id);
+    }
+    case 'pjdel': {
+      const p = await byId('projects', x);
+      need(p, 'Проект уже удалён.');
+      await sv.deleteProject(p, user);
+      return scrProjects(user);
+    }
+    case 'pjset': {
+      need(isAdmin(user));
+      const c = await q.get('SELECT * FROM clients WHERE tg_id = :t', { ':t': x });
+      need(c, 'Клиент не найден.');
+      await sv.setClientProject(c, Number(y), user);
+      return scrProfile(user, x);
+    }
     default:
       return null;
   }
@@ -841,12 +904,15 @@ async function screen(user, name, x) {
     }
     case 'po': return scrPayout(user, Number(x));
     case 'my': return scrMyOrders(user);
-    case 'mw': return scrMyWallet(user);
+    case 'pjme': return scrMyProject(user);
+    case 'pjs': return scrProjects(user);
+    case 'pj': return scrProject(user, Number(x));
+    case 'pjc': return scrClientProjectPick(user, Number(x));
     default: return null;
   }
 }
 
-const INPUT_KEYS = { po: 'order', mbr: 'ex', mbrl: 'ex', rate: 'ex', prio: 'ex', payee: 'ex', accadd: 'payee', accedit: 'acc' };
+const INPUT_KEYS = { po: 'order', mbr: 'ex', mbrl: 'ex', rate: 'ex', prio: 'ex', payee: 'ex', accadd: 'payee', accedit: 'acc', pjren: 'pj' };
 
 /** Кнопки меню: m:… (экран), a:… (действие), i:… (ввод), bk:… (банк), x (отмена). */
 export async function onMenuCallback(cb, parts) {
@@ -862,17 +928,6 @@ export async function onMenuCallback(cb, parts) {
       return true;
     }
     if (kind === 'bk') { await pickBank(cb, Number(name)); return true; }
-    if (kind === 'wn') {
-      const d = await getDialog(user);
-      if (!d || d.kind !== 'wal_net') { await ui.answer(cb, 'Этот выбор уже не актуален.', true); return true; }
-      const client = await q.get('SELECT * FROM clients WHERE tg_id = :t AND active = 1', { ':t': user });
-      need(client);
-      const { address } = JSON.parse(d.data || '{}');
-      await sv.setWallet(client, name, address);
-      await ui.answer(cb, 'Кошелёк сохранён.');
-      await askWalletName(chat, user, `✅ Кошелёк сохранён: ${b(name)} ${code(address)}`, cb.message.message_id);
-      return true;
-    }
     if (kind === 'i') {
       const key = INPUT_KEYS[name];
       await startInput(cb, name, key ? { [key]: Number(x) } : {});

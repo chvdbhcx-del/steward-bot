@@ -61,6 +61,18 @@ export const clients = table('clients', {
   name: text('name').notNull(),
   kind: text('kind').notNull().default('own'), // own | foreign (задел на будущее)
   active: integer('active').notNull().default(1),
+  projectId: integer('project_id'), // выбранный проект (projects.id); пусто — бот попросит выбрать
+});
+
+// Проект, в который идёт выплата клиента (вместо кошелька USDT).
+// Клиент выбирает проект перед началом работы, перечень ведёт сотрудник сети.
+// Начальный перечень (DEP MIDL, DEP BLK, MIDL, BLK) бот записывает сам при первом обращении.
+export const projects = table('projects', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  name: text('name').notNull().unique(),
+  active: integer('active').notNull().default(1),
+  sort: integer('sort').notNull().default(100),
+  createdAt: integer('created_at').notNull(),
 });
 
 export const orders = table('orders', {
@@ -175,12 +187,14 @@ export const payouts = table('payouts', {
   clientId: integer('client_id').notNull(),
   usdt: text('usdt').notNull(), // строкой, «157.07»
   tx: text('tx'), // хеш транзакции, если указан
-  wallet: text('wallet'), // кошелёк клиента на момент выплаты, «TRC20 T…»
+  wallet: text('wallet'), // кошелёк клиента на момент выплаты (старые выплаты, до проектов)
+  project: text('project'), // название проекта клиента на момент выплаты
   confirmedBy: integer('confirmed_by').notNull(),
   confirmedAt: integer('confirmed_at').notNull(),
 }, (t) => ({ clientIdx: index('idx_payouts_client').on(t.clientId) }));
 
-// Кошелёк USDT клиента для выплат. Клиент указывает его сам в профиле.
+// Кошелёк USDT клиента — больше не используется (заменён проектом). Таблица
+// оставлена, чтобы не терять сохранённые адреса.
 export const wallets = table('wallets', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   clientId: integer('client_id').notNull().unique(),
