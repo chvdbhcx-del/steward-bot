@@ -279,7 +279,10 @@ test('сотрудник команды удаляет коллегу через
   const m = await db.get('SELECT * FROM team_members WHERE tg_id = 11');
   await onCallback(cbm(10, `m:team:${w.ex1}`));
   assert.match(lastEdit().text, /Команда «Alpha»/);
-  await press(10, '✖');
+  // на экране команды отдельной кнопки удаления нет — только профиль
+  assert.ok(!buttons(lastEdit()).some((x) => x.text.startsWith('✖')));
+  await press(10, '🪪');
+  await press(10, 'Убрать из «Alpha»');
   await press(10, 'Да, удалить');
   assert.equal(await db.get('SELECT * FROM team_members WHERE id = :id', { ':id': m.id }), null);
 });
@@ -521,6 +524,10 @@ test('профиль сотрудника команды: роль и работ
   assert.match(p.text, /сотрудник команды · Alpha/);
   assert.match(p.text, /Взял заявок: 1/);
   assert.match(p.text, /Проверил чеков: 1/);
+  // у сотрудника команды в профиле нет «Обновить», только «Главное меню»
+  assert.ok(!buttons(p).some((x) => x.text.includes('Обновить')));
+  await onCallback(cbm(1, 'm:pf:11'));
+  assert.ok(buttons(lastEdit()).some((x) => x.text.includes('Обновить')));
   // коллега открывает профиль и может убрать из команды
   await onCallback(cbm(10, 'm:pf:11'));
   assert.ok(buttons(lastEdit()).some((x) => x.text.includes('Убрать из «Alpha»')));

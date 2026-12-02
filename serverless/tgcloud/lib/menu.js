@@ -156,8 +156,7 @@ async function scrTeam(user, exId) {
   for (const m of team) {
     const name = await sv.personName(m.tg_id);
     lines.push(`👤 ${esc(name)}${m.tg_id === user ? ' (вы)' : ''}`);
-    const canRemove = m.tg_id !== user && (admin || !!role);
-    if (canRemove) rm.push(btn(`✖ ${short(name, 18)}`, `m:rmc:${m.id}`));
+    // Удаление сотрудника — в его профиле («✖ Убрать из …»), отдельной кнопки здесь нет
   }
   const manage = admin || !!role;
   const pending = await sv.pendingOf(ex.id);
@@ -177,7 +176,7 @@ async function scrTeam(user, exId) {
       ...(lines.length ? lines : ['Пока никого.']),
       '',
       manage
-        ? `Добавить человека можно по @username (или Telegram ID) либо одноразовой ссылкой на ${INVITE_TTL_HOURS} ч. Если человек ещё не писал боту, роль включится, когда он напишет.`
+        ? `Добавить человека можно по @username (или Telegram ID) либо одноразовой ссылкой на ${INVITE_TTL_HOURS} ч. Если человек ещё не писал боту, роль включится, когда он напишет. Убрать сотрудника из команды можно в его профиле.`
         : '',
     ].join('\n'),
     markup: kb(rows),
@@ -715,7 +714,8 @@ export async function scrProfile(viewer, tgId) {
     return { text: lines.filter((x) => x !== null).join('\n'), markup: kb(rows) };
   }
   if (write) rows.push([write]);
-  rows.push([btn('🔄 Обновить', `m:pf:${tgId}`)]);
+  // «Обновить» в профиле нужна только сотруднику сети: у сотрудника команды и клиента данные профиля не меняются, пока он его смотрит
+  if (admin) rows.push([btn('🔄 Обновить', `m:pf:${tgId}`)]);
   if (admin && !self) rows.push([btn('⬅️ Сотрудники', 'm:stf'), ...home()]);
   else if (!self && leadOf.length) rows.push(back(`m:team:${leadOf[0].exchanger_id}`, '⬅️ К команде'));
   else if (memberships.length || admin) rows.push(home());
