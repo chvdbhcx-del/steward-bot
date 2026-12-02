@@ -279,7 +279,10 @@ test('сотрудник команды удаляет коллегу через
   const m = await db.get('SELECT * FROM team_members WHERE tg_id = 11');
   await onCallback(cbm(10, `m:team:${w.ex1}`));
   assert.match(lastEdit().text, /Команда «Alpha»/);
-  await press(10, '✖');
+  // на экране команды отдельной кнопки удаления нет — только профиль
+  assert.ok(!buttons(lastEdit()).some((x) => x.text.startsWith('✖')));
+  await press(10, '🪪');
+  await press(10, 'Убрать из «Alpha»');
   await press(10, 'Да, удалить');
   assert.equal(await db.get('SELECT * FROM team_members WHERE id = :id', { ':id': m.id }), null);
 });

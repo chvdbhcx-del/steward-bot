@@ -156,8 +156,7 @@ async function scrTeam(user, exId) {
   for (const m of team) {
     const name = await sv.personName(m.tg_id);
     lines.push(`👤 ${esc(name)}${m.tg_id === user ? ' (вы)' : ''}`);
-    const canRemove = m.tg_id !== user && (admin || !!role);
-    if (canRemove) rm.push(btn(`✖ ${short(name, 18)}`, `m:rmc:${m.id}`));
+    // Удаление сотрудника — в его профиле («✖ Убрать из …»), отдельной кнопки здесь нет
   }
   const manage = admin || !!role;
   const pending = await sv.pendingOf(ex.id);
@@ -177,7 +176,7 @@ async function scrTeam(user, exId) {
       ...(lines.length ? lines : ['Пока никого.']),
       '',
       manage
-        ? `Добавить человека можно по @username (или Telegram ID) либо одноразовой ссылкой на ${INVITE_TTL_HOURS} ч. Если человек ещё не писал боту, роль включится, когда он напишет.`
+        ? `Добавить человека можно по @username (или Telegram ID) либо одноразовой ссылкой на ${INVITE_TTL_HOURS} ч. Если человек ещё не писал боту, роль включится, когда он напишет. Убрать сотрудника из команды можно в его профиле.`
         : '',
     ].join('\n'),
     markup: kb(rows),
