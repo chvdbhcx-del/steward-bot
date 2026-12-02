@@ -6,7 +6,7 @@ import * as sv from './services.js';
 import { PENDING_ROLE_TTL_HOURS } from './config.js';
 
 export const HELP = `Текстовые команды сотрудника сети
-Всё то же самое есть в меню на кнопках: /menu или кнопка «☰ Меню».
+Всё то же самое есть в меню на кнопках: /menu.
 
 Обменники
 /exchanger_add Название | приоритет | курс
