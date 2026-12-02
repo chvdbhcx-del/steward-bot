@@ -3,12 +3,14 @@ import * as schema from '../tgcloud/schema.js';
 import { resetDb, db } from './fake-sdk/db.js';
 import { calls, files } from './fake-sdk/index.js';
 import { resetBanksCache } from '../tgcloud/lib/banks.js';
+import { resetProjectsCache, ensureProjects } from '../tgcloud/lib/services.js';
 
 export const fixture = (name) => new Uint8Array(readFileSync(new URL(`./fixtures/${name}`, import.meta.url)));
 
 export async function freshWorld() {
   resetDb(schema);
   resetBanksCache();
+  resetProjectsCache();
   calls.length = 0;
   files.clear();
   const ins = async (sql, p) => (await db.run(sql + ' RETURNING id', p)).rows[0].id;
@@ -22,8 +24,11 @@ export async function freshWorld() {
   const a1 = await ins("INSERT INTO accounts (payee_id, phone10, bank_id, status, updated_at) VALUES (:p, '9123456789', :b, 'active', :t)", { ':p': p1, ':b': sber, ':t': t });
   const a2 = await ins("INSERT INTO accounts (payee_id, phone10, bank_id, status, updated_at) VALUES (:p, '9001112233', :b, 'active', :t)", { ':p': p2, ':b': tbank, ':t': t });
   await db.run("INSERT INTO team_members (exchanger_id, tg_id, role) VALUES (:e, 11, 'support'), (:e, 10, 'lead'), (:e2, 21, 'support')", { ':e': ex1, ':e2': ex2 });
-  const client = await ins("INSERT INTO clients (tg_id, name, kind, active) VALUES (500, 'Клиент', 'own', 1)");
-  return { sber, tbank, ex1, ex2, p1, p2, a1, a2, client };
+  // Начальный перечень проектов; тестовый клиент уже выбрал первый (DEP MIDL)
+  await ensureProjects();
+  const projects = Object.fromEntries((await db.all('SELECT id, name FROM projects')).map((r) => [r.name, r.id]));
+  const client = await ins("INSERT INTO clients (tg_id, name, kind, active, project_id) VALUES (500, 'Клиент', 'own', 1, :p)", { ':p': projects['DEP MIDL'] });
+  return { sber, tbank, ex1, ex2, p1, p2, a1, a2, client, projects };
 }
 
 export { calls, files, db };

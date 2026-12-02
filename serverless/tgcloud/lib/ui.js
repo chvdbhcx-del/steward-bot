@@ -183,7 +183,7 @@ export function receiptCaption(d, notes = [], verdict = null) {
     '',
     `💰 Должно поступить: ${b(rub(o.amount))}`,
     ...reqLines,
-    `👤 Клиент: ${esc(d.clientName)}`,
+    // Кто из клиентов прислал чек, видит только сотрудник сети (adminReview, карточка выплаты).
     `🕒 Реквизиты выданы в ${hhmm(o.issued_at)}`,
     ...(notes.length ? ['', ...notes.map(esc)] : []),
     '',
