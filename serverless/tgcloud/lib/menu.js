@@ -5,7 +5,7 @@
 import { api } from 'sdk';
 import { q, byId, insert, now, audit } from './store.js';
 import { S } from './status.js';
-import { isAdmin, INVITE_TTL_HOURS, PENDING_ROLE_TTL_HOURS, MAX_RECEIPT_BYTES } from './config.js';
+import { isAdmin, ADMIN_IDS, INVITE_TTL_HOURS, PENDING_ROLE_TTL_HOURS, MAX_RECEIPT_BYTES } from './config.js';
 import { formatAmount, formatPhone, phone10, payeeKind, legalForm } from './normalize.js';
 import * as sv from './services.js';
 import { esc, b, code, kb, btn, urlBtn, botUsername } from './ui.js';
@@ -330,24 +330,101 @@ async function scrOrders(user, f = 'today') {
   };
 }
 
-async function scrClients(user) {
+export const CLIENTS_PAGE = 15;
+
+// Telegram ID сотрудников сети одной строкой для SQL (только числа из config.js)
+const adminIdsSql = () => ADMIN_IDS.map(Number).filter(Number.isFinite).join(', ') || '0';
+// Клиент — тот, кто есть в clients, но не в команде обменника и не сотрудник сети
+const CLIENT_ONLY = () => `c.tg_id NOT IN (SELECT tg_id FROM team_members) AND c.tg_id NOT IN (${adminIdsSql()})`;
+
+/**
+ * Категории списка «Клиенты». По умолчанию — только клиенты; сотрудники
+ * обменников и сети — отдельными кнопками-фильтрами, без смешивания.
+ */
+const PEOPLE_CATS = {
+  cl: {
+    title: 'Активные клиенты', tab: '🟢 Клиенты', icon: '🟢',
+    empty: 'Активных клиентов пока нет. Клиентом становится любой, кто пишет боту в личку.',
+    rows: () => q.all(
+      `SELECT c.tg_id, c.name, p.username, pr.name AS extra FROM clients c
+       LEFT JOIN people p ON p.tg_id = c.tg_id
+       LEFT JOIN projects pr ON pr.id = c.project_id
+       WHERE c.active = 1 AND ${CLIENT_ONLY()}
+       ORDER BY COALESCE(p.seen_at, 0) DESC, c.id DESC`,
+    ).then((r) => r.map((x) => ({ ...x, extra: x.extra || 'без проекта' }))),
+  },
+  clo: {
+    title: 'Отключённые клиенты', tab: '⛔ Отключённые', icon: '⛔',
+    empty: 'Отключённых клиентов нет.',
+    rows: () => q.all(
+      `SELECT c.tg_id, c.name, p.username, pr.name AS extra FROM clients c
+       LEFT JOIN people p ON p.tg_id = c.tg_id
+       LEFT JOIN projects pr ON pr.id = c.project_id
+       WHERE c.active = 0 AND ${CLIENT_ONLY()}
+       ORDER BY COALESCE(p.seen_at, 0) DESC, c.id DESC`,
+    ).then((r) => r.map((x) => ({ ...x, extra: x.extra || 'без проекта' }))),
+  },
+  cls: {
+    title: 'Сотрудники обменников', tab: '🏪 Обменники', icon: '🏪',
+    empty: 'В командах обменников пока никого нет.',
+    rows: () => q.all(
+      `SELECT m.tg_id, COALESCE(p.name, c.name, 'ID ' || m.tg_id) AS name, p.username,
+              GROUP_CONCAT(e.name, ', ') AS extra
+       FROM team_members m
+       JOIN exchangers e ON e.id = m.exchanger_id
+       LEFT JOIN people p ON p.tg_id = m.tg_id
+       LEFT JOIN clients c ON c.tg_id = m.tg_id
+       GROUP BY m.tg_id
+       ORDER BY MIN(e.priority), MIN(e.id), m.tg_id`,
+    ),
+  },
+  cla: {
+    title: 'Сотрудники сети', tab: '🛠 Сеть', icon: '🛠',
+    empty: 'Список сотрудников сети пуст (ADMIN_IDS в config.js).',
+    rows: async () => {
+      const people = new Map((await q.all(`SELECT tg_id, name, username FROM people WHERE tg_id IN (${adminIdsSql()})`)).map((r) => [r.tg_id, r]));
+      return ADMIN_IDS.map((id) => ({ tg_id: id, name: people.get(id)?.name || `ID ${id}`, username: people.get(id)?.username, extra: people.has(id) ? null : 'ещё не писал боту' }));
+    },
+  },
+};
+
+/**
+ * Список людей для сотрудника сети по категориям, постранично по CLIENTS_PAGE.
+ * Клиенты — сначала те, кто писал боту недавно. Кнопка человека открывает профиль
+ * (у клиента там «Сменить проект» и отключение).
+ */
+async function scrClients(user, catKey, pageArg) {
   need(isAdmin(user));
-  const tot = await q.get('SELECT COUNT(*) AS n, COALESCE(SUM(active), 0) AS a FROM clients');
-  const last = await q.all('SELECT * FROM clients ORDER BY id DESC LIMIT 10');
+  const cat = PEOPLE_CATS[catKey] || PEOPLE_CATS.cl;
+  const key = PEOPLE_CATS[catKey] ? catKey : 'cl';
+  const all = await cat.rows();
+  const counts = {};
+  for (const k of Object.keys(PEOPLE_CATS)) counts[k] = k === key ? all.length : (await PEOPLE_CATS[k].rows()).length;
+  const pages = Math.max(1, Math.ceil(all.length / CLIENTS_PAGE));
+  const page = Math.min(Math.max(0, Math.floor(Number(pageArg)) || 0), pages - 1);
+  const list = all.slice(page * CLIENTS_PAGE, (page + 1) * CLIENTS_PAGE);
+  const line = (r, i) => `${page * CLIENTS_PAGE + i + 1}. ${cat.icon} ${esc(short(r.name, 28))}${r.username ? ` · @${esc(r.username)}` : ''}${r.extra ? ` · ${esc(r.extra)}` : ''}`;
+  const nav = [];
+  if (pages > 1) {
+    nav.push(btn(page > 0 ? '◀️' : '·', `m:${key}:${page > 0 ? page - 1 : page}`));
+    nav.push(btn(`${page + 1} / ${pages}`, `m:${key}:${page}`));
+    nav.push(btn(page < pages - 1 ? '▶️' : '·', `m:${key}:${page < pages - 1 ? page + 1 : page}`));
+  }
+  const tabs = Object.entries(PEOPLE_CATS).map(([k, c]) => btn(`${k === key ? '• ' : ''}${c.tab} (${counts[k]})`, `m:${k}:0`));
   return {
     text: [
-      `👤 ${b('Клиенты')}`,
+      `👤 ${b(cat.title)}`,
       '',
-      `Всего: ${tot.n}, активных: ${tot.a}`,
-      'Клиентом автоматически становится любой, кто пишет боту в личку.',
+      `Клиентов: ${counts.cl} активных, ${counts.clo} отключено`,
+      pages > 1 ? `Страница ${page + 1} из ${pages}` : null,
       '',
-      'Последние:',
-      ...last.map((c) => `${c.active ? '🟢' : '⛔'} ${esc(c.name)} · ID ${code(c.tg_id)}`),
-      '',
-      'Нажмите на клиента, чтобы открыть профиль.',
-    ].join('\n'),
+      ...(list.length ? list.map(line) : [cat.empty]),
+      list.length ? '\nНажмите на человека, чтобы открыть профиль.' : null,
+    ].filter((x) => x !== null).join('\n'),
     markup: kb([
-      ...rows2(last.map((c) => btn(`${c.active ? '🟢' : '⛔'} ${short(c.name, 18)}`, `m:pf:${c.tg_id}`))),
+      ...rows2(list.map((r) => btn(`${cat.icon} ${short(r.name, 18)}`, `m:pf:${r.tg_id}`))),
+      ...(nav.length ? [nav] : []),
+      ...rows2(tabs),
       [btn('🔎 Найти по @username или ID', 'i:find')],
       home(),
     ]),
@@ -934,7 +1011,10 @@ async function screen(user, name, x) {
     case 'ac': return scrAccount(user, Number(x));
     case 'py': return scrPayee(user, Number(x));
     case 'ord': return scrOrders(user, x);
-    case 'cl': return scrClients(user);
+    case 'cl':
+    case 'clo':
+    case 'cls':
+    case 'cla': return scrClients(user, name, x);
     case 'pf': return scrProfile(user, Number(x));
     case 'pfo': {
       const o = await byId('orders', Number(x));
