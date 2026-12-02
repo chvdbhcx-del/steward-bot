@@ -229,3 +229,16 @@ export const reqPrompts = table('req_prompts', {
   open: integer('open').notNull().default(1),
   createdAt: integer('created_at').notNull(),
 }, (t) => ({ msgIdx: index('idx_req_prompts_msg').on(t.chatId, t.messageId) }));
+
+// Открытая панель обменника в личке сотрудника: бот сам обновляет её текст и
+// кнопки, когда меняются данные (заявки, курс, счета, команда), вместо кнопки
+// «Обновить». В каждом чате следим только за последней панелью.
+export const panels = table('panels', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: integer('chat_id').notNull().unique(),
+  messageId: integer('message_id').notNull(),
+  tgId: integer('tg_id').notNull(),
+  exchangerId: integer('exchanger_id').notNull(),
+  body: text('body').notNull(), // текст и кнопки, показанные сейчас
+  shownAt: integer('shown_at').notNull(),
+});
