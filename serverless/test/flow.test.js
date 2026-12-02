@@ -185,6 +185,11 @@ test('сквозной сценарий через обработчики', asyn
   assert.ok(sent((c) => c.chat_id === 10 && c.text?.includes('Счёт №1 добавлен')).length);
   assert.equal((await db.get('SELECT COUNT(*) AS n FROM accounts')).n, 1); // посторонний счёт не добавил
 
+  // новый клиент без проекта: сначала выбор проекта, заявка не создаётся
+  await onMessage(msg(500, '1 000,00\nСбер'));
+  assert.equal(await db.get('SELECT id FROM orders'), null);
+  const pick = sent((c) => c.chat_id === 500 && c.text?.includes('Выберите проект')).at(-1);
+  await onCallback(cbm(500, pick.reply_markup.inline_keyboard[0][0].callback_data));
   await onMessage(msg(500, '1 000,00\nСбер'));
   const offer = sent((c) => c.chat_id === -1001 && c.text?.includes('Новая заявка'))[0];
   const data = offer.reply_markup.inline_keyboard[0][0].callback_data;
@@ -207,7 +212,14 @@ test('новый пользователь автоматически стано�
   const c = await db.get('SELECT * FROM clients WHERE tg_id = 777');
   assert.equal(c.name, 'Пётр');
   assert.equal(c.kind, 'own');
-  assert.ok(sent((x) => x.chat_id === 777 && x.text.includes('сумму')).length);
+  // перед началом работы — выбор проекта из начального перечня
+  const pick = sent((x) => x.chat_id === 777 && x.text?.includes('Выберите проект')).at(-1);
+  assert.deepEqual(pick.reply_markup.inline_keyboard.flat().map((b) => b.text), ['DEP MIDL', 'DEP BLK', 'MIDL', 'BLK']);
+  await onMessage(msg(777, '2000\nСбер'));
+  assert.equal(await db.get('SELECT id FROM orders'), null);
+  await onCallback(cbm(777, `pj:${w.projects['DEP BLK']}`));
+  assert.equal((await db.get('SELECT project_id FROM clients WHERE tg_id = 777')).project_id, w.projects['DEP BLK']);
+  assert.ok(sent((x) => x.chat_id === 777 && x.text?.includes('Ваш проект: <b>DEP BLK</b>') && x.text.includes('сумму')).length);
   await onMessage(msg(777, '2000\nСбер'));
   assert.ok(await db.get("SELECT id FROM orders WHERE client_id = :c", { ':c': c.id }));
 });
@@ -628,55 +640,111 @@ test('сообщение в непривязанном чате — бот вы�
 
 // ---------- кошелёк USDT ----------
 
-const TRON = 'TQrZ8tKfjL2kK1j3SS1uWpV6a1hX3Z9xYq';
-const EVM = '0x52908400098527886E0F7030069857D2E4169EE7';
-
-test('клиент указывает кошелёк TRC20 в профиле, админ видит его в выплате', async () => {
+test('выплата: проект клиента в карточке, в записи и в уведомлении; обменник проект не видит', async () => {
   await onMessage(msg(500, '🪪 Профиль'));
-  let p = myProf();
-  assert.match(p.text, /Кошелёк не указан/);
-  assert.ok(buttons(p).some((x) => x.callback_data === 'i:wal'));
-  await onCallback(cbm(500, 'i:wal'));
-  await onMessage(msg(500, 'мой кошелёк'));
-  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Не похоже на адрес')).length);
-  await onMessage(msg(500, TRON));
-  assert.equal((await sv.walletOf(w.client)).network, 'TRC20');
-  assert.equal(await db.get('SELECT id FROM orders'), null); // адрес не стал заявкой
-  await onMessage(msg(500, '🪪 Профиль'));
-  p = myProf();
-  assert.match(p.text, /👛 TRC20 <code>TQrZ…Z9xYq<\/code>/);
-  await onCallback(cbm(500, 'm:mw'));
-  assert.match(lastEdit().text, new RegExp(`TRC20\\n<code>${TRON}</code>`));
-  // выплата: адрес в карточке, в уведомлении и в записи
+  const p = myProf();
+  assert.match(p.text, /📁 Проект: <b>DEP MIDL<\/b>/);
+  assert.ok(!buttons(p).some((x) => /wal|pj/.test(x.callback_data))); // клиент сам проект не меняет
   const o = await accepted();
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Оплата подтверждена') && c.text.includes('проект <b>DEP MIDL</b>')).length);
   const card = calls.filter((c) => c.chat_id === 1 && c.text?.includes('К выплате')).at(-1);
-  assert.match(card.text, new RegExp(`Кошелёк: <b>TRC20</b> <code>${TRON}</code>`));
+  assert.match(card.text, /📁 Проект: <b>DEP MIDL<\/b>/);
+  assert.doesNotMatch(card.text, /Кошел/);
   await sv.confirmPayout(o, 1);
-  assert.equal((await sv.payoutOf(o.id)).wallet, `TRC20 ${TRON}`);
-  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('на TRC20 <code>TQrZ…Z9xYq</code>')).length);
-  // админ видит кошелёк в профиле клиента
-  await onCallback(cbm(1, 'm:pf:500'));
-  assert.match(lastEdit().text, new RegExp(TRON));
-  assert.ok(!buttons(lastEdit()).some((x) => x.callback_data === 'i:wal'));
+  assert.equal((await sv.payoutOf(o.id)).project, 'DEP MIDL');
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Отправлено') && c.text.includes('проект <b>DEP MIDL</b>')).length);
+  // в чат обменника — только сумма, без проекта и клиента
+  const exNote = sent((c) => c.chat_id === -1001 && c.text?.includes('Выплата по')).at(-1);
+  assert.doesNotMatch(exNote.text, /DEP MIDL|Клиент/);
+  // после переименования проекта прошлая выплата хранит старое название
+  await sv.renameProject(await db.get('SELECT * FROM projects WHERE id = :p', { ':p': w.projects['DEP MIDL'] }), 'DEP MID', 1);
+  await onCallback(cbm(1, `m:po:${o.id}`));
+  assert.match(lastEdit().text, /Проект: <b>DEP MIDL<\/b>/);
 });
 
-test('адрес 0x: клиент выбирает сеть; без кошелька — напоминание и предупреждение админу', async () => {
-  const o = await accepted();
-  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('укажите кошелёк')).length);
-  assert.match(calls.filter((c) => c.chat_id === 1 && c.text?.includes('К выплате')).at(-1).text, /не указал кошелёк/);
-  await onCallback(cbm(500, 'i:wal'));
-  await onMessage(msg(500, EVM));
-  const pick = calls.filter((c) => c.chat_id === 500 && c.text?.includes('двух сетей')).at(-1);
-  assert.deepEqual(buttons(pick).map((x) => x.callback_data), ['wn:ERC20', 'wn:BEP20', 'x']);
-  await onCallback(cbm(500, 'wn:BEP20'));
-  const wl = await sv.walletOf(w.client);
-  assert.equal(wl.network, 'BEP20');
-  assert.equal(wl.address, EVM);
-  // смена кошелька при невыплаченной заявке — сеть уведомлена
-  await onCallback(cbm(500, 'i:wal'));
-  await onMessage(msg(500, TRON));
-  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('сменил кошелёк')).length);
-  assert.ok(o);
+test('клиент без проекта: заявка не создаётся, но чек по уже открытой заявке принимается', async () => {
+  const o = await issued();
+  await db.run('UPDATE clients SET project_id = NULL WHERE id = :c', { ':c': w.client });
+  await onMessage(msg(500, undefined, undefined, { photo: [{ file_id: 'PH1', file_unique_id: 'u1', file_size: 1000 }] }));
+  assert.equal((await order(o.id)).status, S.receiptReceived);
+  await sv.teamConfirm(await order(o.id), 11, true);
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('Проект клиента не выбран')).length);
+  await db.run('UPDATE orders SET status = :s', { ':s': S.rejected });
+  await onMessage(msg(500, '3000\nСбер'));
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM orders')).n, 1);
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Выберите проект')).length);
+  // /start тоже ведёт на выбор проекта
+  await onMessage(msg(500, '/start'));
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Добро пожаловать') && c.text.includes('Выберите проект')).length);
+});
+
+test('сменить проект клиента может только сотрудник сети', async () => {
+  // клиент повторно выбрать не может
+  await onCallback(cbm(500, `pj:${w.projects.BLK}`));
+  assert.equal((await client()).project_id, w.projects['DEP MIDL']);
+  assert.ok(sent((c) => c.method === 'answerCallbackQuery' && c.show_alert && c.text.includes('сотрудник сети')).length);
+  // сотрудник команды обменника — тоже нет
+  await onCallback(cbm(10, `a:pjset:500:${w.projects.BLK}`));
+  assert.equal((await client()).project_id, w.projects['DEP MIDL']);
+  // сотрудник сети: профиль клиента → «Сменить проект» → BLK
+  await onCallback(cbm(1, 'm:pf:500'));
+  assert.match(lastEdit().text, /📁 Проект: <b>DEP MIDL<\/b>/);
+  await press(1, 'Сменить проект');
+  assert.match(lastEdit().text, /Сейчас: <b>DEP MIDL<\/b>/);
+  await press(1, 'DEP BLK');
+  assert.equal((await client()).project_id, w.projects['DEP BLK']);
+  assert.match(lastEdit().text, /📁 Проект: <b>DEP BLK<\/b>/);
+  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Сотрудник сети сменил ваш проект: <b>DEP BLK</b>')).length);
+  assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'client_project_changed' AND actor = 1"));
+  // отключённый проект назначить нельзя
+  await db.run('UPDATE projects SET active = 0 WHERE id = :p', { ':p': w.projects.MIDL });
+  await assert.rejects(sv.setClientProject(await client(), w.projects.MIDL, 1), /недоступен/);
+});
+
+test('сотрудник сети ведёт перечень проектов: добавить, переименовать, отключить, удалить', async () => {
+  // команда обменника и клиент перечень не видят
+  await onCallback(cbm(10, 'm:pjs'));
+  assert.ok(sent((c) => c.method === 'answerCallbackQuery' && c.show_alert).length);
+  await onCallback(cbm(1, 'm:home'));
+  await press(1, 'Проекты');
+  assert.match(lastEdit().text, /🟢 DEP MIDL · клиентов: 1/);
+  assert.match(lastEdit().text, /🟢 BLK · клиентов: 0/);
+  // добавить
+  await press(1, 'Добавить проект');
+  await onMessage(msg(1, '  dep   midl '));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('уже есть')).length);
+  await onMessage(msg(1, 'NEW ONE'));
+  const neu = await db.get("SELECT * FROM projects WHERE name = 'NEW ONE'");
+  assert.ok(neu && neu.active === 1);
+  // переименовать
+  await onCallback(cbm(1, `i:pjren:${neu.id}`));
+  await onMessage(msg(1, 'x'.repeat(40)));
+  assert.ok(sent((c) => c.chat_id === 1 && c.text?.includes('длиннее')).length);
+  await onMessage(msg(1, 'NEW TWO'));
+  assert.equal((await db.get('SELECT name FROM projects WHERE id = :i', { ':i': neu.id })).name, 'NEW TWO');
+  // удалить проект без клиентов
+  await onCallback(cbm(1, `m:pj:${neu.id}`));
+  await press(1, 'Удалить');
+  assert.equal(await db.get('SELECT id FROM projects WHERE id = :i', { ':i': neu.id }), null);
+  // проект с клиентами не удаляется, кнопки «Удалить» нет
+  await onCallback(cbm(1, `m:pj:${w.projects['DEP MIDL']}`));
+  assert.ok(!buttons(lastEdit()).some((x) => x.text.includes('Удалить')));
+  await assert.rejects(sv.deleteProject(await db.get('SELECT * FROM projects WHERE id = :i', { ':i': w.projects['DEP MIDL'] }), 1), /переведите/);
+  // отключить: его нет в выборе, а клиенту этого проекта бот предложит выбрать другой
+  await press(1, 'Отключить');
+  assert.equal((await db.get('SELECT active FROM projects WHERE id = :i', { ':i': w.projects['DEP MIDL'] })).active, 0);
+  await onMessage(msg(500, '1000\nСбер'));
+  assert.equal(await db.get('SELECT id FROM orders'), null);
+  const pick = sent((c) => c.chat_id === 500 && c.text?.includes('Выберите проект')).at(-1);
+  assert.deepEqual(buttons(pick).map((x) => x.text), ['DEP BLK', 'MIDL', 'BLK']);
+  await onCallback(cbm(500, `pj:${w.projects['DEP MIDL']}`));
+  assert.equal((await client()).project_id, w.projects['DEP MIDL']);
+  await onCallback(cbm(500, `pj:${w.projects.MIDL}`));
+  assert.equal((await client()).project_id, w.projects.MIDL);
+  // начальный перечень записывается один раз: удалённые проекты не возвращаются
+  await db.run('DELETE FROM projects');
+  sv.resetProjectsCache();
+  assert.deepEqual(await sv.allProjects(), []);
 });
 
 test('отмена ввода', async () => {
@@ -710,6 +778,7 @@ async function freshWorldEmpty() {
   const schema = await import('../tgcloud/schema.js');
   resetDb(schema);
   (await import('../tgcloud/lib/banks.js')).resetBanksCache();
+  sv.resetProjectsCache();
   calls.length = 0;
 }
 
@@ -782,29 +851,6 @@ test('сотрудник команды сам заводит получател
   await assert.rejects(sv.setPayeeActive(p, true, 11), /сотрудник сети/);
   await sv.setPayeeActive(p, true, 1);
   assert.equal((await db.get('SELECT active FROM payees WHERE id = :p', { ':p': p.id })).active, 1);
-});
-
-test('клиент называет кошелёк, название видно в профиле и в выплате', async () => {
-  const TRON = 'TQrZ8tKfjL2kK1j3SS1uWpV6a1hX3Z9xYq';
-  await onCallback(cbm(500, 'i:wal'));
-  await onMessage(msg(500, TRON));
-  assert.ok(sent((c) => c.chat_id === 500 && c.text?.includes('Как назвать кошелёк')).length);
-  await onMessage(msg(500, 'Binance'));
-  assert.equal((await sv.walletOf(w.client)).label, 'Binance');
-  await onMessage(msg(500, '🪪 Профиль'));
-  assert.match(myProf().text, /👛 Binance · TRC20/);
-  await onCallback(cbm(500, 'm:mw'));
-  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === 'i:walname'));
-  // новый адрес сбрасывает название, а заявка вместо названия остаётся заявкой
-  await onCallback(cbm(500, 'i:wal'));
-  await onMessage(msg(500, 'TXYZ8tKfjL2kK1j3SS1uWpV6a1hX3Z9xYq'));
-  assert.equal((await sv.walletOf(w.client)).label, null);
-  await onMessage(msg(500, '15000\nСбер'));
-  assert.equal((await sv.walletOf(w.client)).label, null);
-  assert.ok(await order(1));
-  await sv.setWalletLabel(await client(), 'Основной');
-  assert.equal((await sv.walletOf(w.client)).label, 'Основной');
-  await assert.rejects(sv.setWalletLabel(await client(), 'x'.repeat(40)), /32/);
 });
 
 test('чек PDF без mime_type (по имени файла) принимается так же, как скриншот', async () => {
