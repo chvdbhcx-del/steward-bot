@@ -37,7 +37,7 @@ export async function memberRole(exchangerId, tgId) {
 
 export const leadExchangers = (tgId) =>
   q.all(
-    'SELECT e.* FROM exchangers e JOIN team_members m ON m.exchanger_id = e.id WHERE m.tg_id = :t',
+    'SELECT e.* FROM exchangers e JOIN team_members m ON m.exchanger_id = e.id WHERE m.tg_id = :t AND e.deleted_at IS NULL',
     { ':t': tgId },
   );
 
@@ -522,7 +522,7 @@ export const teamOf = (exchangerId) =>
   q.all("SELECT * FROM team_members WHERE exchanger_id = :e ORDER BY id", { ':e': exchangerId });
 
 export const memberExchangers = (tgId) =>
-  q.all('SELECT e.*, m.role AS my_role FROM exchangers e JOIN team_members m ON m.exchanger_id = e.id WHERE m.tg_id = :t ORDER BY e.priority, e.id', { ':t': tgId });
+  q.all('SELECT e.*, m.role AS my_role FROM exchangers e JOIN team_members m ON m.exchanger_id = e.id WHERE m.tg_id = :t AND e.deleted_at IS NULL ORDER BY e.priority, e.id', { ':t': tgId });
 
 /** Сотрудник сети — всё; руководитель команды — свой обменник. */
 export async function canManage(tgId, exchangerId) {
@@ -572,7 +572,7 @@ export async function acceptInvite(code, from) {
   if (inv.used_by) throw new UserError('Это приглашение уже использовано. Попросите новую ссылку.');
   if (inv.expires_at < now()) throw new UserError('Срок приглашения истёк. Попросите новую ссылку.');
   const ex = await byId('exchangers', inv.exchanger_id);
-  if (!ex) throw new UserError('Обменник больше не существует.');
+  if (!ex || ex.deleted_at) throw new UserError('Обменник больше не существует.');
   const busy = await q.get(
     `SELECT o.id FROM orders o JOIN clients c ON c.id = o.client_id
       WHERE c.tg_id = :t AND o.status IN (:a, :b, :c)`,
@@ -623,7 +623,7 @@ export async function grantRole(exchangerId, who, role = MEMBER, actor) {
   role = MEMBER;
   await checkGrant(exchangerId, actor);
   const ex = await byId('exchangers', exchangerId);
-  if (!ex) throw new UserError('Обменник не найден.');
+  if (!ex || ex.deleted_at) throw new UserError('Обменник не найден.');
   const raw = String(who || '').trim();
   let tgId = /^\d{1,15}$/.test(raw) ? Number(raw) : null;
   let username = null;
@@ -691,6 +691,58 @@ export async function addExchanger(name, rate, actor) {
   return id;
 }
 
+// Незавершённые заявки обменника: пока они есть, удалить его нельзя.
+const OPEN_ORDER_STATUSES = [S.issued, S.receiptReceived, S.receiptMatched, S.adminReview];
+
+/** Что мешает удалить обменник: заявки в работе и заявки, предложенные ему прямо сейчас. */
+export async function exchangerBlockers(exchangerId) {
+  const orders = await q.all(
+    `SELECT id FROM orders WHERE exchanger_id = :e AND status IN (${OPEN_ORDER_STATUSES.map((_, i) => `:s${i}`).join(', ')}) ORDER BY id`,
+    { ':e': exchangerId, ...Object.fromEntries(OPEN_ORDER_STATUSES.map((st, i) => [`:s${i}`, st])) },
+  );
+  const offers = await q.all('SELECT order_id FROM offers WHERE exchanger_id = :e AND open = 1 ORDER BY order_id', { ':e': exchangerId });
+  return { orders: orders.map((r) => r.id), offers: offers.map((r) => r.order_id) };
+}
+
+/**
+ * Удалить обменник (только сотрудник сети). История не стирается: заявки,
+ * чеки, счета и журнал остаются. Обменник выключается и скрывается, чат
+ * команды отвязывается (его можно привязать к другому обменнику), получатели
+ * и счета выключаются, команда и неиспользованные приглашения убираются.
+ */
+export async function deleteExchanger(ex, actor) {
+  if (!isAdmin(actor)) throw new UserError('Удалить обменник может только сотрудник сети.');
+  if (ex.deleted_at) throw new UserError('Обменник уже удалён.');
+  const bl = await exchangerBlockers(ex.id);
+  if (bl.orders.length) throw new UserError(`У обменника незавершённые заявки: №${bl.orders.join(', №')}. Сначала завершите их.`);
+  if (bl.offers.length) throw new UserError(`Обменнику сейчас предложена заявка №${bl.offers.join(', №')}. Подождите, пока её возьмут или она уйдёт дальше.`);
+  const team = await teamOf(ex.id);
+  const t = now();
+  await q.run('UPDATE exchangers SET active = 0, chat_id = NULL, deleted_at = :t WHERE id = :id', { ':t': t, ':id': ex.id });
+  await q.run('UPDATE payees SET active = 0 WHERE exchanger_id = :e', { ':e': ex.id });
+  await q.run("UPDATE accounts SET status = 'disabled', updated_at = :t WHERE payee_id IN (SELECT id FROM payees WHERE exchanger_id = :e) AND status = 'active'", { ':t': t, ':e': ex.id });
+  await q.run('DELETE FROM team_members WHERE exchanger_id = :e', { ':e': ex.id });
+  await q.run('DELETE FROM invites WHERE exchanger_id = :e AND used_by IS NULL', { ':e': ex.id });
+  await q.run('DELETE FROM pending_roles WHERE exchanger_id = :e AND used_by IS NULL', { ':e': ex.id });
+  await q.run('DELETE FROM panels WHERE exchanger_id = :e', { ':e': ex.id });
+  await q.run('UPDATE req_prompts SET open = 0 WHERE exchanger_id = :e', { ':e': ex.id });
+  await audit(actor, 'exchanger_deleted', 'exchanger', ex.id, { name: ex.name, chat_id: ex.chat_id, team: team.map((m) => m.tg_id) });
+  if (ex.chat_id) await ui.toChat(ex.chat_id, `🗑 Обменник «${ui.esc(ex.name)}» удалён сотрудником сети. Заявки в этот чат больше не приходят.`);
+  for (const m of team) if (!isAdmin(m.tg_id)) await ui.html(m.tg_id, `🗑 Обменник «${ui.esc(ex.name)}» удалён сотрудником сети. Вы больше не в его команде.`);
+}
+
+/**
+ * Вернуть удалённый обменник. Он остаётся выключенным, без чата и команды;
+ * получатели и счета тоже выключены — их включают заново (получателя — сеть,
+ * с той же проверкой ЮЛ/ИП).
+ */
+export async function restoreExchanger(ex, actor) {
+  if (!isAdmin(actor)) throw new UserError('Восстановить обменник может только сотрудник сети.');
+  if (!ex.deleted_at) return;
+  await q.run('UPDATE exchangers SET deleted_at = NULL, active = 0 WHERE id = :id', { ':id': ex.id });
+  await audit(actor, 'exchanger_restored', 'exchanger', ex.id, { name: ex.name });
+}
+
 /** Курс меняет сотрудник сети или руководитель команды. */
 export async function changeRate(ex, rate, actor) {
   if (!(await canManage(actor, ex.id))) throw new UserError('Менять курс может руководитель команды.');
@@ -705,7 +757,7 @@ export async function changeRate(ex, rate, actor) {
  */
 export async function addPayee(exchangerId, name, inn, actor) {
   const ex = await byId('exchangers', exchangerId);
-  if (!ex) throw new UserError('Обменник не найден.');
+  if (!ex || ex.deleted_at) throw new UserError('Обменник не найден.');
   if (!(await canManage(actor, ex.id))) throw new UserError('Получателя заводит сотрудник команды этого обменника.');
   const k = payeeKind(name, inn);
   if (k.error) throw new UserError(k.error);

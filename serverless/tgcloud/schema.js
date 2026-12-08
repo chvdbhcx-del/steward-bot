@@ -12,6 +12,9 @@ export const exchangers = table('exchangers', {
   rate: text('rate').notNull(), // RUB за 1 USDT, строкой (без потери точности)
   active: integer('active').notNull().default(1),
   createdAt: integer('created_at').notNull(),
+  // Удалён сотрудником сети: скрыт из списков, заявки не получает. Строка и вся
+  // история (заявки, чеки, счета, журнал) остаются; восстановить может сеть.
+  deletedAt: integer('deleted_at'),
 });
 
 export const rateHistory = table('rate_history', {

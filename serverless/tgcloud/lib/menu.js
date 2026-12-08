@@ -31,7 +31,7 @@ const need = (ok, text = 'Нет доступа.') => { if (!ok) throw new Denie
 
 async function scrHome(user) {
   if (isAdmin(user)) {
-    const exs = await q.all('SELECT * FROM exchangers');
+    const exs = await q.all('SELECT * FROM exchangers WHERE deleted_at IS NULL');
     const today = await q.get('SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN status = :acc THEN amount END), 0) AS sum FROM orders WHERE created_at >= :t', { ':t': todayStart(), ':acc': S.accepted });
     const review = await q.get('SELECT COUNT(*) AS n FROM orders WHERE status = :s', { ':s': S.adminReview });
     const waiting = await q.get('SELECT COUNT(*) AS n FROM orders WHERE status IN (:a, :b)', { ':a': S.receiptReceived, ':b': S.receiptMatched });
@@ -67,13 +67,44 @@ async function scrHome(user) {
 
 async function scrExchangers(user) {
   need(isAdmin(user));
-  const exs = await q.all('SELECT * FROM exchangers ORDER BY priority, id');
+  const exs = await q.all('SELECT * FROM exchangers WHERE deleted_at IS NULL ORDER BY priority, id');
+  const gone = await q.get('SELECT COUNT(*) AS n FROM exchangers WHERE deleted_at IS NOT NULL');
   return {
     text: `🏪 ${b('Обменники')}\n\nПорядок в списке — порядок, в котором обменники получают заявки.` + (exs.length ? '' : '\n\nПока ни одного. Добавьте первый.'),
     markup: kb([
       ...exs.map((e) => [btn(`${e.active ? '🟢' : '⚪️'} ${e.priority}. ${e.name} · ${e.rate}${e.chat_id ? '' : ' · нет чата'}`, `m:ex:${e.id}`)]),
       [btn('➕ Добавить обменник', 'i:exnew')],
+      gone.n ? [btn(`🗑 Удалённые · ${gone.n}`, 'm:exdl')] : null,
       home(),
+    ]),
+  };
+}
+
+/** Удалённые обменники: история сохранена, можно вернуть. */
+async function scrExchangersDeleted(user) {
+  need(isAdmin(user));
+  const exs = await q.all('SELECT * FROM exchangers WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC');
+  return {
+    text: `🗑 ${b('Удалённые обменники')}\n\nЗаявки, чеки и счета этих обменников сохранены. Откройте обменник, чтобы вернуть его.` + (exs.length ? '' : '\n\nУдалённых нет.'),
+    markup: kb([
+      ...exs.map((e) => [btn(`🗑 ${e.name} · удалён ${ui.dateTime(e.deleted_at)}`, `m:ex:${e.id}`)]),
+      back('m:exs', '⬅️ К обменникам'),
+    ]),
+  };
+}
+
+/** Удалённый обменник: только сотруднику сети, с кнопкой «Восстановить». */
+function scrExchangerDeleted(ex) {
+  return {
+    text: [
+      `🗑 ${b(ex.name)} · удалён ${esc(ui.dateTime(ex.deleted_at))}`,
+      '',
+      'Заявки в него не уходят, команды и чата нет, получатели и счета выключены.',
+      'История заявок и чеков сохранена.',
+    ].join('\n'),
+    markup: kb([
+      [btn('♻️ Восстановить', `a:exrs:${ex.id}`)],
+      back('m:exdl', '⬅️ К удалённым'),
     ]),
   };
 }
@@ -81,8 +112,9 @@ async function scrExchangers(user) {
 async function scrExchanger(user, exId) {
   const ex = await byId('exchangers', exId);
   need(ex, 'Обменник не найден.');
-  const role = await sv.memberRole(ex.id, user);
   const admin = isAdmin(user);
+  if (ex.deleted_at) { need(admin, 'Обменник удалён.'); return scrExchangerDeleted(ex); }
+  const role = await sv.memberRole(ex.id, user);
   need(admin || role);
   const manage = admin || !!role;
   const team = await sv.teamOf(ex.id);
@@ -113,21 +145,58 @@ async function scrExchanger(user, exId) {
 async function scrExchangerMore(user, exId) {
   need(isAdmin(user));
   const ex = await byId('exchangers', exId);
-  need(ex, 'Обменник не найден.');
+  need(ex && !ex.deleted_at, 'Обменник не найден.');
   return {
     text: `⚙️ ${b(ex.name)} · №${ex.id}\nМесто в очереди: ${ex.priority}`,
     markup: kb([
       [btn('↕️ Очередь', `i:prio:${ex.id}`), btn(ex.active ? '⏸ Отключить' : '▶️ Включить', `a:exon:${ex.id}`)],
       ex.chat_id ? [btn('🔗 Перепривязать чат', `m:bind:${ex.id}`)] : null,
+      [btn('🗑 Удалить обменник', `m:exdc:${ex.id}`)],
       back(`m:ex:${ex.id}`),
     ]),
+  };
+}
+
+/** Подтверждение удаления: что произойдёт и что мешает. */
+async function scrExchangerDeleteConfirm(user, exId) {
+  need(isAdmin(user));
+  const ex = await byId('exchangers', exId);
+  need(ex && !ex.deleted_at, 'Обменник уже удалён.');
+  const bl = await sv.exchangerBlockers(ex.id);
+  const team = await sv.teamOf(ex.id);
+  const accs = await q.get('SELECT COUNT(*) AS n FROM accounts a JOIN payees p ON p.id = a.payee_id WHERE p.exchanger_id = :e', { ':e': ex.id });
+  const head = `🗑 ${b(`Удалить обменник «${ex.name}»?`)}`;
+  if (bl.orders.length || bl.offers.length) {
+    return {
+      text: [
+        head,
+        '',
+        bl.orders.length ? `⛔ Сейчас нельзя: незавершённые заявки ${esc(bl.orders.map((n) => `№${n}`).join(', '))}. Сначала завершите их.` : null,
+        bl.offers.length ? `⛔ Сейчас нельзя: обменнику предложена заявка ${esc(bl.offers.map((n) => `№${n}`).join(', '))}. Подождите, пока её возьмут или она уйдёт дальше.` : null,
+        '',
+        'Если нужно просто остановить заявки — нажмите «⏸ Отключить» в «Ещё».',
+      ].filter((x) => x !== null).join('\n'),
+      markup: kb([back(`m:exm:${ex.id}`)]),
+    };
+  }
+  return {
+    text: [
+      head,
+      '',
+      '• обменник пропадёт из списков и перестанет получать заявки;',
+      ex.chat_id ? '• чат команды отвяжется, его можно будет привязать к другому обменнику;' : null,
+      `• команда (${team.length}) потеряет доступ, неиспользованные приглашения сгорят;`,
+      `• получатели и счета (${accs.n}) выключатся;`,
+      '• заявки, чеки и журнал сохранятся — обменник можно вернуть из «🗑 Удалённые».',
+    ].filter((x) => x !== null).join('\n'),
+    markup: kb([[btn('🗑 Да, удалить', `a:exdel:${ex.id}`), btn('Отмена', `m:exm:${ex.id}`)]]),
   };
 }
 
 async function scrBind(user, exId) {
   need(isAdmin(user));
   const ex = await byId('exchangers', exId);
-  need(ex, 'Обменник не найден.');
+  need(ex && !ex.deleted_at, 'Обменник не найден.');
   const name = await botUsername();
   const rows = [];
   if (name) rows.push([urlBtn('➕ Добавить бота в чат команды', `https://t.me/${name}?startgroup=bind_${ex.id}`)]);
@@ -147,7 +216,7 @@ async function scrBind(user, exId) {
 
 async function scrTeam(user, exId) {
   const ex = await byId('exchangers', exId);
-  need(ex, 'Обменник не найден.');
+  need(ex && !ex.deleted_at, 'Обменник не найден.');
   const admin = isAdmin(user);
   const role = await sv.memberRole(ex.id, user);
   need(admin || role);
@@ -198,7 +267,7 @@ async function scrRemoveConfirm(user, memberId) {
 async function scrInvite(user, exId) {
   const role = sv.MEMBER;
   const ex = await byId('exchangers', exId);
-  need(ex, 'Обменник не найден.');
+  need(ex && !ex.deleted_at, 'Обменник не найден.');
   const c = await sv.createInvite(ex.id, role, user);
   const name = await botUsername();
   const link = name ? `https://t.me/${name}?start=inv_${c}` : null;
@@ -224,7 +293,7 @@ async function scrInvite(user, exId) {
 
 async function scrAccounts(user, exId) {
   const ex = await byId('exchangers', exId);
-  need(ex, 'Обменник не найден.');
+  need(ex && !ex.deleted_at, 'Обменник не найден.');
   const admin = isAdmin(user);
   const role = await sv.memberRole(ex.id, user);
   need(admin || role);
@@ -1061,9 +1130,25 @@ async function pickBank(cb, bankId) {
 async function action(cb, name, x, y) {
   const user = cb.from.id;
   switch (name) {
+    case 'exdel': {
+      need(isAdmin(user));
+      const ex = await byId('exchangers', x);
+      need(ex && !ex.deleted_at, 'Обменник уже удалён.');
+      await sv.deleteExchanger(ex, user);
+      await ui.answer(cb, 'Обменник удалён.');
+      return scrExchangers(user);
+    }
+    case 'exrs': {
+      need(isAdmin(user));
+      const ex = await byId('exchangers', x);
+      need(ex, 'Обменник не найден.');
+      await sv.restoreExchanger(ex, user);
+      return scrExchanger(user, ex.id);
+    }
     case 'exon': {
       need(isAdmin(user));
       const ex = await byId('exchangers', x);
+      need(ex && !ex.deleted_at, 'Обменник удалён.');
       await q.run('UPDATE exchangers SET active = :a WHERE id = :id', { ':a': ex.active ? 0 : 1, ':id': ex.id });
       await audit(user, ex.active ? 'exchanger_off' : 'exchanger_on', 'exchanger', ex.id);
       return scrExchanger(user, ex.id);
@@ -1140,6 +1225,8 @@ async function screen(user, name, x, y) {
     case 'home': return scrHome(user);
     case 'exs': return scrExchangers(user);
     case 'exm': return scrExchangerMore(user, Number(x));
+    case 'exdc': return scrExchangerDeleteConfirm(user, Number(x));
+    case 'exdl': return scrExchangersDeleted(user);
     case 'ex': return scrExchanger(user, Number(x));
     case 'bind': return scrBind(user, Number(x));
     case 'team': return scrTeam(user, Number(x));

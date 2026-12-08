@@ -67,16 +67,18 @@ export async function adminCommand(cmd, args, msg) {
       if (chat.type !== 'group' && chat.type !== 'supergroup') return 'Команду /bind нужно отправить в чате обменника.';
       const ex = isInt(a[0]) ? await byId('exchangers', Number(a[0])) : null;
       if (!ex) return 'Формат: /bind <№ обменника>';
+      if (ex.deleted_at) return `Обменник «${ex.name}» удалён. Сначала восстановите его в меню: Обменники → 🗑 Удалённые.`;
       await update('exchangers', ex.id, { chat_id: chat.id });
       await audit(me, 'chat_bound', 'exchanger', ex.id, { chat_id: chat.id });
       return `Чат привязан к обменнику «${ex.name}».`;
     }
     case 'exchangers': {
-      const rows = await q.all('SELECT * FROM exchangers ORDER BY priority, id');
+      const rows = await q.all('SELECT * FROM exchangers WHERE deleted_at IS NULL ORDER BY priority, id');
       return rows.map((e) => `№${e.id} ${e.name}: приоритет ${e.priority}, курс ${e.rate}, ${e.active ? 'активен' : 'отключён'}, чат ${e.chat_id ? 'привязан' : 'не привязан'}`).join('\n') || 'Обменников нет.';
     }
     case 'exchanger': {
       const ex = isInt(a[0]) ? await byId('exchangers', Number(a[0])) : null;
+      if (ex?.deleted_at) return `Обменник «${ex.name}» удалён.`;
       if (!ex || a.length < 2) return 'Формат: /exchanger <№> priority <n> | rate <курс> | on | off';
       if (a[1] === 'priority' && isInt(a[2])) {
         await update('exchangers', ex.id, { priority: Number(a[2]) });
