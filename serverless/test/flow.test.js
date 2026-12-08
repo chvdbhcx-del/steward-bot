@@ -1201,3 +1201,56 @@ test('панель по /start приходит новым сообщением 
   assert.ok(e, 'панель не обновилась');
   assert.match(e.text, /<b>99<\/b>/);
 });
+
+test('удаление обменника: подтверждение, скрытие без потери истории, восстановление', async () => {
+  // в «Ещё» есть «Удалить», сотруднику команды экран подтверждения недоступен
+  await onCallback(cbm(1, `m:exm:${w.ex1}`));
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === `m:exdc:${w.ex1}`));
+  await onCallback(cbm(10, `m:exdc:${w.ex1}`));
+  assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Нет доступа.'));
+  await onCallback(cbm(10, `a:exdel:${w.ex1}`));
+  assert.equal((await db.get('SELECT deleted_at FROM exchangers WHERE id = :e', { ':e': w.ex1 })).deleted_at, null);
+
+  // заявка в работе мешает удалению
+  const id = await newOrder();
+  assert.equal(await sv.takeOrder(id, w.a1, 11, -1001), 'ok');
+  await onCallback(cbm(1, `m:exdc:${w.ex1}`));
+  assert.match(lastEdit().text, new RegExp(`незавершённые заявки №${id}`));
+  assert.ok(!buttons(lastEdit()).some((x) => x.callback_data === `a:exdel:${w.ex1}`));
+  await db.run('UPDATE orders SET status = :s WHERE id = :id', { ':s': S.accepted, ':id': id });
+
+  // подтверждение и удаление
+  await onCallback(cbm(1, `m:exdc:${w.ex1}`));
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === `a:exdel:${w.ex1}`));
+  await onCallback(cbm(1, `a:exdel:${w.ex1}`));
+  const ex = await db.get('SELECT * FROM exchangers WHERE id = :e', { ':e': w.ex1 });
+  assert.ok(ex.deleted_at);
+  assert.equal(ex.active, 0);
+  assert.equal(ex.chat_id, null);
+  assert.equal((await db.get('SELECT active FROM payees WHERE id = :p', { ':p': w.p1 })).active, 0);
+  assert.equal((await db.get('SELECT status FROM accounts WHERE id = :a', { ':a': w.a1 })).status, 'disabled');
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM team_members WHERE exchanger_id = :e', { ':e': w.ex1 })).n, 0);
+  assert.ok(await order(id), 'заявка сохранилась');
+  assert.ok(sent((c) => c.chat_id === -1001 && c.text?.includes('удалён')).length);
+  // в списке нет, есть «Удалённые»
+  const list = buttons(lastEdit());
+  assert.ok(!list.some((x) => x.callback_data === `m:ex:${w.ex1}`));
+  assert.ok(list.some((x) => x.callback_data === 'm:exdl'));
+  // новые заявки идут только в Beta
+  calls.length = 0;
+  await newOrder();
+  assert.equal(sent((c) => c.chat_id === -1001).length, 0);
+  assert.equal(sent((c) => c.chat_id === -1002 && c.text?.includes('Новая заявка')).length, 1);
+  // бывший сотрудник не видит обменник
+  await onCallback(cbm(10, `m:ex:${w.ex1}`));
+  assert.ok(calls.some((c) => c.method === 'answerCallbackQuery' && c.text === 'Обменник удалён.'));
+
+  // восстановление: выключен, без чата; получатель остаётся выключенным
+  await onCallback(cbm(1, `m:ex:${w.ex1}`));
+  assert.ok(buttons(lastEdit()).some((x) => x.callback_data === `a:exrs:${w.ex1}`));
+  await onCallback(cbm(1, `a:exrs:${w.ex1}`));
+  const back = await db.get('SELECT * FROM exchangers WHERE id = :e', { ':e': w.ex1 });
+  assert.equal(back.deleted_at, null);
+  assert.equal(back.active, 0);
+  assert.equal((await db.get('SELECT active FROM payees WHERE id = :p', { ':p': w.p1 })).active, 0);
+});
